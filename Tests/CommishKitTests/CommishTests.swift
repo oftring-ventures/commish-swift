@@ -92,6 +92,35 @@ final class CommishTests: XCTestCase {
         ])
     }
 
+    func testAnAppExtensionSendsUnsignedAndNotesItOnce() async throws {
+        let notes = Notes()
+        let recorder = Recorder(saved, saved)
+        let apple = FakeApple()
+        Commish.state.configure(
+            appKey: appKey, apiURL: Commish.productionAPI, transport: recorder, service: apple,
+            keys: MemoryKeyStore(), bundleURL: URL(fileURLWithPath: "/Shop.app/PlugIns/Share.appex"),
+            note: { notes.add($0) })
+        Commish.setCustomerID("customer_1")
+        try await Commish.sendCode("TEST-7Q2KD")
+        try await Commish.sendCode("TEST-7Q2KD")
+
+        XCTAssertEqual(notes.all, [State.unsignedNote])
+        XCTAssertTrue(apple.all.isEmpty)
+        XCTAssertEqual(
+            try JSONSerialization.jsonObject(with: XCTUnwrap(recorder.requests.first?.httpBody)) as? [String: String],
+            ["code": "TEST-7Q2KD", "customerId": "customer_1"])
+    }
+
+    func testConfiguringAgainKeepsTheLineAndTheStartedRegistration() throws {
+        configure(Recorder())
+        Commish.setCustomerID("customer_1")
+        let before = try Commish.state.ready().0
+        configure(Recorder())
+        let after = try Commish.state.ready().0
+        XCTAssertTrue(before.turns === after.turns)
+        XCTAssertTrue(before.started === after.started)
+    }
+
     func testSigningOutClearsTheCustomer() async {
         configure(Recorder(saved))
         Commish.setCustomerID("customer_1")

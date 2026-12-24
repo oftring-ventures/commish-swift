@@ -16,6 +16,8 @@ final class Recorder: Transport, @unchecked Sendable {
     private let lock = NSLock()
     private var replies: [Reply]
     private var sent: [URLRequest] = []
+    /// Runs when a request arrives, with how many there are now.
+    var arrived: (@Sendable (Int) -> Void)?
 
     init(_ replies: Reply...) { self.replies = replies }
 
@@ -32,6 +34,7 @@ final class Recorder: Transport, @unchecked Sendable {
             sent.append(request)
             return replies.isEmpty ? .failure(.unknown) : replies.removeFirst()
         }()
+        arrived?(requests.count)
         switch reply {
         case let .answer(status, body, headers):
             let response = HTTPURLResponse(
@@ -99,6 +102,9 @@ final class FakeApple: AttestService, @unchecked Sendable {
     private var calls: [Call] = []
     private var attestFailures: [AttestFailure?]
     private var assertFailures: [AttestFailure?]
+    private var vouchedFor: Set<String> = []
+    /// Holds a call up for as long as it runs.
+    var hold: (@Sendable (Call) async -> Void)?
 
     /// Each list says how the next calls fail. `nil`, and every call after the list, succeeds.
     init(attest: [AttestFailure?] = [], assert: [AttestFailure?] = []) {
@@ -121,29 +127,38 @@ final class FakeApple: AttestService, @unchecked Sendable {
     static func keyID(_ number: Int) -> String { Data(repeating: UInt8(number), count: 32).base64EncodedString() }
 
     func generateKey() async throws -> String {
-        locked {
+        let id = locked {
             made += 1
             calls.append(.generate(Self.keyID(made)))
             return Self.keyID(made)
         }
+        await hold?(.generate(id))
+        return id
     }
 
     func attestKey(_ id: String, clientDataHash: Data) async throws -> Data {
+        locked { calls.append(.attest(id, clientDataHash)) }
         // Lets another call in, as the real service does.
         await Task.yield()
+        await hold?(.attest(id, clientDataHash))
         return try locked {
-            calls.append(.attest(id, clientDataHash))
             if !attestFailures.isEmpty, let failure = attestFailures.removeFirst() { throw failure }
+            // Apple vouches for a key once.
+            guard vouchedFor.insert(id).inserted else { throw AttestFailure.keyGone }
             return Data("attestation of \(id)".utf8)
         }
     }
 
     func generateAssertion(_ id: String, clientDataHash: Data) async throws -> Data {
-        await Task.yield()
-        return try locked {
+        let count = locked {
             calls.append(.assert(id, clientDataHash))
+            return calls.count
+        }
+        await Task.yield()
+        await hold?(.assert(id, clientDataHash))
+        return try locked {
             if !assertFailures.isEmpty, let failure = assertFailures.removeFirst() { throw failure }
-            return Data("assertion \(calls.count)".utf8)
+            return Data("assertion \(count)".utf8)
         }
     }
 }
@@ -160,6 +175,7 @@ struct UnsupportedDevice: AttestService {
 final class MemoryKeyStore: KeyStore, @unchecked Sendable {
     private let lock = NSLock()
     private var kept: [String: DeviceKey]
+    private var times: [String: [Date]] = [:]
 
     init(_ key: DeviceKey? = nil) { kept = key.map { [appKey: $0] } ?? [:] }
 
@@ -174,7 +190,40 @@ final class MemoryKeyStore: KeyStore, @unchecked Sendable {
         defer { lock.unlock() }
         kept[appKey] = key
     }
+
+    func timesMade(for appKey: String) -> [Date] {
+        lock.lock()
+        defer { lock.unlock() }
+        return times[appKey] ?? []
+    }
+
+    func keep(timesMade: [Date], for appKey: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        times[appKey] = timesMade
+    }
 }
+
+/// A clock that moves only when a test says so.
+final class Clock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var time = Date(timeIntervalSince1970: 1_800_000_000)
+
+    var now: Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return time
+    }
+
+    func pass(_ seconds: TimeInterval) {
+        lock.lock()
+        defer { lock.unlock() }
+        time += seconds
+    }
+}
+
+/// Cancels the task that runs this, which goes on until it looks.
+func cancelThisTask() { withUnsafeCurrentTask { $0?.cancel() } }
 
 /// Keeps the notes a developer would read.
 final class Notes: @unchecked Sendable {

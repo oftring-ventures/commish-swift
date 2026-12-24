@@ -39,8 +39,12 @@ public enum Commish {
     /// only when Commish has the code for that customer. Anything that kept the code from
     /// being sent or saved is thrown as a ``CommishError``.
     ///
-    /// An iPhone or iPad signs the code with a key Apple vouches for. A simulator can't:
-    /// its code goes unsigned and counts in Test only.
+    /// Cancelling the task throws `CancellationError`. The code may already have been saved
+    /// by then. Sending it again is safe.
+    ///
+    /// An app on an iPhone or iPad signs the code with a key Apple vouches for. A simulator,
+    /// a Mac (also one that runs your iPad app) and an app extension can't: from there the
+    /// code goes unsigned and counts in Test only.
     @discardableResult
     public static func sendCode(_ code: String) async throws -> CodeResult {
         let (sender, customerID) = try state.ready()
@@ -75,9 +79,8 @@ public enum CommishError: Error, Sendable, Equatable {
     /// Commish or Apple's service could not be reached, or Commish could not save the code.
     /// Sending it again is safe.
     case unavailable
-    /// Commish could not confirm that Apple vouches for this copy of the app, so the code
-    /// was not saved. This happens on altered devices and in copies that were not installed
-    /// with Xcode, TestFlight or the App Store. Trying again will not help.
+    /// Commish could not accept this device's proof, also after a second key. The app's
+    /// identity on record at Commish may not match this build.
     case attestationRefused
 }
 
@@ -97,9 +100,8 @@ extension CommishError: LocalizedError {
         case .unavailable:
             return "Commish or Apple's service could not be reached. Try again."
         case .attestationRefused:
-            return "Commish could not confirm that Apple vouches for this copy of the app, so the code "
-                + "was not saved. Install the app with Xcode, TestFlight or the App Store on a device "
-                + "that is not altered."
+            return "Commish could not accept this device's proof, also after a second key. "
+                + "The app's identity on record at Commish may not match this build."
         }
     }
 }
@@ -112,20 +114,24 @@ final class State: @unchecked Sendable {
     private var unsignedNoteSent = false
     /// Shared by every sender, so configuring again never lets two codes sign at once.
     private let turns = Turns()
+    /// Shared for the same reason: configuring again goes on with a registration.
+    private let started = StartedRegistrations()
 
     static let unsignedNote =
-        "Commish: this device can't sign a code (a simulator can't). The code was sent unsigned "
-        + "and counts in Test only. Use an iPhone to finish."
+        "Commish: a code can't be signed here (a simulator, a Mac and an app extension can't). "
+        + "The code was sent unsigned and counts in Test only. Use the app itself on an iPhone to finish."
 
     func configure(
         appKey: String, apiURL: URL, transport: any Transport,
         service: any AttestService = AppleAttestService(), keys: any KeyStore = DefaultsKeyStore(),
+        bundleURL: URL = Bundle.main.bundleURL,
         note: @escaping @Sendable (String) -> Void = { text in
             Logger(subsystem: "sh.commish.CommishKit", category: "codes").notice("\(text, privacy: .public)")
         }
     ) {
         let sender = CodeSender(
             appKey: appKey, apiURL: apiURL, transport: transport, service: service, keys: keys, turns: turns,
+            started: started, bundleURL: bundleURL,
             unsigned: { [weak self] in
                 if self?.isFirstUnsigned() == true { note(Self.unsignedNote) }
             })

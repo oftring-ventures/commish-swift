@@ -6,6 +6,9 @@ actor Turns {
     private var isTaken = false
     private var waiting: [(id: UUID, turn: CheckedContinuation<Void, any Error>)] = []
 
+    /// How many calls wait for their turn.
+    var line: Int { waiting.count }
+
     func take<T: Sendable>(_ work: @Sendable () async throws -> T) async throws -> T {
         try await wait()
         defer { pass() }
@@ -13,6 +16,9 @@ actor Turns {
     }
 
     private func wait() async throws {
+        // A call cancelled later is taken out of the line by `leave`, which can only run
+        // once this function has put it there.
+        try Task.checkCancellation()
         guard isTaken else {
             isTaken = true
             return
@@ -20,11 +26,7 @@ actor Turns {
         let id = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (turn: CheckedContinuation<Void, any Error>) in
-                if Task.isCancelled {
-                    turn.resume(throwing: CancellationError())
-                } else {
-                    waiting.append((id: id, turn: turn))
-                }
+                waiting.append((id: id, turn: turn))
             }
         } onCancel: {
             Task { await self.leave(id) }

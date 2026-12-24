@@ -13,16 +13,16 @@ final class SignedSenderTests: XCTestCase {
 
     private func signer(
         _ recorder: Recorder, _ apple: FakeApple = FakeApple(), _ keys: MemoryKeyStore = MemoryKeyStore(),
-        pauses: Pauses = Pauses()
+        pauses: Pauses = Pauses(), clock: Clock = Clock()
     ) -> CodeSender {
         CodeSender(
             appKey: appKey, apiURL: Commish.productionAPI, transport: recorder, service: apple, keys: keys,
-            unsigned: { XCTFail("A code went unsigned.") }, pause: { pauses.add($0) })
+            unsigned: { XCTFail("A code went unsigned.") }, pause: { pauses.add($0) }, now: { clock.now })
     }
 
     /// A store that holds a key from an earlier launch, on record.
     private func registeredStore() -> MemoryKeyStore {
-        MemoryKeyStore(DeviceKey(id: "kept", isRegistered: true))
+        MemoryKeyStore(DeviceKey(id: "kept", stage: .registered))
     }
 
     private func send(_ sender: CodeSender) async throws -> CodeResult {
@@ -87,7 +87,7 @@ final class SignedSenderTests: XCTestCase {
         XCTAssertEqual(
             apple.all,
             [.generate(first), .attest(first, hash(Data(number(1).utf8))), .assert(first, hash(bytes))])
-        XCTAssertEqual(keys.key(for: appKey), DeviceKey(id: first, isRegistered: true))
+        XCTAssertEqual(keys.key(for: appKey), DeviceKey(id: first, stage: .registered))
     }
 
     func testTheNextSendUsesTheSameKey() async throws {
@@ -153,20 +153,37 @@ final class SignedSenderTests: XCTestCase {
     }
 
     func testAKeyAppleWasTooBusyForIsAttestedByTheNextSend() async throws {
-        let recorder = Recorder(challenge(1), challenge(2), registered, challenge(3), saved)
+        let recorder = Recorder(challenge(1), registered, challenge(2), saved)
         let apple = FakeApple(attest: [.busy, .busy, .busy])
         let keys = MemoryKeyStore()
         let pauses = Pauses()
-        let sender = signer(recorder, apple, keys, pauses: pauses)
+        let clock = Clock()
+        let sender = signer(recorder, apple, keys, pauses: pauses, clock: clock)
         let error = await thrown { try await self.send(sender) }
 
         XCTAssertEqual(error as? CommishError, .unavailable)
         XCTAssertEqual(pauses.all, [1, 3])
-        XCTAssertEqual(keys.key(for: appKey), DeviceKey(id: first, isRegistered: false))
+        XCTAssertEqual(keys.key(for: appKey), DeviceKey(id: first, stage: .made))
 
+        // The same number, so the same hash: Apple asks for both.
+        clock.pass(239)
         let result = try await send(sender)
         XCTAssertEqual(result, .saved)
         XCTAssertEqual(apple.keysMade, 1)
+        let asked = apple.all.filter { if case .attest = $0 { return true } else { return false } }
+        XCTAssertEqual(asked, Array(repeating: .attest(first, hash(Data(number(1).utf8))), count: 4))
+        XCTAssertEqual(try body(recorder.requests[1])["challenge"], number(1))
+    }
+
+    func testAnOldNumberIsNotUsedForALaterAttestation() async throws {
+        let recorder = Recorder(challenge(1), challenge(2), registered, challenge(3), saved)
+        let apple = FakeApple(attest: [.busy, .busy, .busy])
+        let clock = Clock()
+        let sender = signer(recorder, apple, clock: clock)
+        _ = await thrown { try await self.send(sender) }
+        clock.pass(240)
+        let result = try await send(sender)
+        XCTAssertEqual(result, .saved)
         XCTAssertEqual(apple.attested, [first, first, first, first])
         XCTAssertEqual(try body(recorder.requests[2])["challenge"], number(2))
     }
@@ -194,7 +211,7 @@ final class SignedSenderTests: XCTestCase {
         XCTAssertEqual(result, .saved)
         XCTAssertEqual(paths(recorder), ["challenges", "challenges", "keys", "challenges", "codes"])
         XCTAssertEqual(apple.signed, ["kept", first])
-        XCTAssertEqual(keys.key(for: appKey), DeviceKey(id: first, isRegistered: true))
+        XCTAssertEqual(keys.key(for: appKey), DeviceKey(id: first, stage: .registered))
     }
 
     func testAKeyThatIsGoneTwiceIsUnavailable() async {
@@ -205,12 +222,272 @@ final class SignedSenderTests: XCTestCase {
         XCTAssertEqual(apple.keysMade, 1)
     }
 
-    func testAnotherSigningFailureKeepsTheKey() async {
+    func testAKeyThatFailsToSignThreeSendsInARowIsReplaced() async throws {
+        // Busy is a failure of the device here: signing asks no service of Apple's.
+        for failure in [AttestFailure.other, .busy] {
+            let keys = registeredStore()
+            let apple = FakeApple(assert: [failure, failure, failure])
+            let recorder = Recorder(
+                challenge(1), challenge(2), challenge(3), challenge(4), registered, challenge(5), saved)
+            let sender = signer(recorder, apple, keys)
+            for failures in 1...2 {
+                let error = await thrown { try await self.send(sender) }
+                XCTAssertEqual(error as? CommishError, .unavailable)
+                XCTAssertEqual(
+                    keys.key(for: appKey), DeviceKey(id: "kept", stage: .registered, failures: failures))
+            }
+            let result = try await send(sender)
+            XCTAssertEqual(result, .saved)
+            XCTAssertEqual(apple.signed, ["kept", "kept", "kept", first])
+            XCTAssertEqual(keys.key(for: appKey), DeviceKey(id: first, stage: .registered))
+        }
+    }
+
+    func testAnAnswerBetweenFailuresStartsTheCountAgain() async throws {
+        for answer in [saved, unknown] {
+            let keys = registeredStore()
+            let apple = FakeApple(assert: [.other, .other, nil, .other, .other])
+            let recorder = Recorder(
+                challenge(1), challenge(2), challenge(3), answer, challenge(4), challenge(5))
+            let sender = signer(recorder, apple, keys)
+            for _ in 1...2 { _ = await thrown { try await self.send(sender) } }
+            _ = try await send(sender)
+            XCTAssertEqual(keys.key(for: appKey), DeviceKey(id: "kept", stage: .registered))
+            for _ in 1...2 { _ = await thrown { try await self.send(sender) } }
+            XCTAssertEqual(apple.keysMade, 0)
+            XCTAssertEqual(keys.key(for: appKey)?.failures, 2)
+        }
+    }
+
+    func testAKeyWhoseSignaturesAreAlwaysStaleIsReplacedByTheThirdSend() async throws {
         let keys = registeredStore()
-        let apple = FakeApple(assert: [.other])
-        let error = await thrown { try await self.send(self.signer(Recorder(challenge(1)), apple, keys)) }
+        let apple = FakeApple()
+        for _ in 1...2 {
+            let recorder = Recorder(
+                challenge(1), staleSignature, challenge(2), staleSignature, challenge(3), staleSignature)
+            let error = await thrown { try await self.send(self.signer(recorder, apple, keys)) }
+            XCTAssertEqual(error as? CommishError, .unavailable)
+        }
+        XCTAssertEqual(apple.keysMade, 0)
+        let recorder = Recorder(
+            challenge(1), staleSignature, challenge(2), staleSignature, challenge(3), staleSignature,
+            challenge(4), registered, challenge(5), saved)
+        let result = try await send(signer(recorder, apple, keys))
+        XCTAssertEqual(result, .saved)
+        XCTAssertEqual(apple.keysMade, 1)
+    }
+
+    func testBeingOfflineOrRefusedForNowNeverCostsAKey() async {
+        let keys = registeredStore()
+        let apple = FakeApple()
+        let replies: [Recorder.Reply] = [
+            .failure(.notConnectedToInternet), .answer(503, "{}"), .answer(500, "{}"), .answer(429, "{}"),
+        ]
+        for reply in replies {
+            for _ in 1...4 {
+                let onCode = Recorder(challenge(1), reply, challenge(2), reply, challenge(3), reply)
+                _ = await thrown { try await self.send(self.signer(onCode, apple, keys)) }
+                _ = await thrown { try await self.send(self.signer(Recorder(reply, reply, reply), apple, keys)) }
+            }
+        }
+        XCTAssertEqual(keys.key(for: appKey), DeviceKey(id: "kept", stage: .registered))
+        XCTAssertEqual(apple.keysMade, 0)
+    }
+
+    func testOnlyTwoRefusalsByCommishAreFinal() async {
+        // Gone, then refused.
+        let gone = Recorder(challenge(1), attestationRequired, challenge(2), attestationRefused)
+        let first = await thrown { try await self.send(self.signer(gone, FakeApple(), self.registeredStore())) }
+        XCTAssertEqual(first as? CommishError, .unavailable)
+        XCTAssertEqual(gone.requests.count, 4)
+
+        // Refused, then gone.
+        let refused = Recorder(challenge(1), signatureRefused, challenge(2))
+        let apple = FakeApple(attest: [.other])
+        let second = await thrown { try await self.send(self.signer(refused, apple, self.registeredStore())) }
+        XCTAssertEqual(second as? CommishError, .unavailable)
+        XCTAssertEqual(refused.requests.count, 3)
+    }
+
+    func testThreeKeysAnHourAreTheMost() async throws {
+        let keys = MemoryKeyStore()
+        let clock = Clock()
+        let apple = FakeApple()
+        let refused = Recorder(challenge(1), attestationRefused, challenge(2), attestationRefused)
+        _ = await thrown { try await self.send(self.signer(refused, apple, keys, clock: clock)) }
+        XCTAssertEqual(apple.keysMade, 2)
+
+        clock.pass(60)
+        let third = Recorder(challenge(3), attestationRefused)
+        let error = await thrown { try await self.send(self.signer(third, apple, keys, clock: clock)) }
         XCTAssertEqual(error as? CommishError, .unavailable)
-        XCTAssertEqual(keys.key(for: appKey), DeviceKey(id: "kept", isRegistered: true))
+        XCTAssertEqual(apple.keysMade, 3)
+
+        let calls = apple.all.count
+        let bounded = Recorder()
+        clock.pass(3539)
+        let again = await thrown { try await self.send(self.signer(bounded, apple, keys, clock: clock)) }
+        XCTAssertEqual(again as? CommishError, .unavailable)
+        XCTAssertEqual(apple.all.count, calls)
+        XCTAssertTrue(bounded.requests.isEmpty)
+
+        // The first two are an hour old now.
+        clock.pass(1)
+        let later = Recorder(challenge(4), registered, challenge(5), saved)
+        let result = try await send(signer(later, apple, keys, clock: clock))
+        XCTAssertEqual(result, .saved)
+        XCTAssertEqual(apple.keysMade, 4)
+    }
+
+    // MARK: Interrupted registrations
+
+    func testAnInterruptedRegistrationIsSentAgain() async throws {
+        let interruptions: [Recorder.Reply] = [.answer(429, "{}"), .answer(500, "{}"), .failure(.cancelled)]
+        for interruption in interruptions {
+            let recorder = Recorder(challenge(1), interruption, registered, challenge(2), saved)
+            let apple = FakeApple()
+            let keys = MemoryKeyStore()
+            let clock = Clock()
+            let sender = signer(recorder, apple, keys, clock: clock)
+            _ = await thrown { try await self.send(sender) }
+            XCTAssertEqual(keys.key(for: appKey), DeviceKey(id: first, stage: .attested))
+
+            clock.pass(239)
+            let result = try await send(sender)
+            XCTAssertEqual(result, .saved)
+            XCTAssertEqual(paths(recorder), ["challenges", "keys", "keys", "challenges", "codes"])
+            XCTAssertEqual(recorder.requests[1], recorder.requests[2])
+            XCTAssertEqual(apple.keysMade, 1)
+            XCTAssertEqual(apple.attested, [first])
+        }
+    }
+
+    func testARegistrationThatArrivedAfterAllIsNotARefusal() async throws {
+        // The first send's answer was lost to a cancelled task. The number is used up.
+        let recorder = Recorder(challenge(1), .failure(.cancelled), attestationRefused, challenge(2), saved)
+        let apple = FakeApple()
+        let sender = signer(recorder, apple)
+        _ = await thrown { try await self.send(sender) }
+        let result = try await send(sender)
+        XCTAssertEqual(result, .saved)
+        XCTAssertEqual(apple.keysMade, 1)
+    }
+
+    func testAServerThatWasDownGetsTheSameRegistration() async throws {
+        let down = Recorder.Reply.answer(503, "{}")
+        let recorder = Recorder(
+            challenge(1), down, down, down, down, down, down, registered, challenge(2), saved)
+        let apple = FakeApple()
+        let sender = signer(recorder, apple)
+        let error = await thrown { try await self.send(sender) }
+        XCTAssertEqual(error as? CommishError, .unavailable)
+        let result = try await send(sender)
+        XCTAssertEqual(result, .saved)
+        XCTAssertEqual(recorder.requests[1], recorder.requests[7])
+        XCTAssertEqual(apple.attested, [first])
+    }
+
+    func testAnAttestedKeyIsNeverAttestedAgain() async throws {
+        // Too late for the same registration, or after the app was closed: the code says
+        // whether Commish has the key.
+        for wasClosed in [false, true] {
+            let recorder = Recorder(challenge(1), .answer(500, "{}"), challenge(2), saved)
+            let apple = FakeApple()
+            let keys = MemoryKeyStore()
+            let clock = Clock()
+            let sender = signer(recorder, apple, keys, clock: clock)
+            _ = await thrown { try await self.send(sender) }
+            if !wasClosed { clock.pass(240) }
+            let result = try await send(wasClosed ? signer(recorder, apple, keys, clock: clock) : sender)
+            XCTAssertEqual(result, .saved)
+            XCTAssertEqual(apple.attested, [first])
+            XCTAssertEqual(keys.key(for: appKey), DeviceKey(id: first, stage: .registered))
+        }
+    }
+
+    func testAnAttestedKeyCommishDoesNotHaveIsReplaced() async throws {
+        let recorder = Recorder(
+            challenge(1), attestationRequired, challenge(2), registered, challenge(3), saved)
+        let apple = FakeApple()
+        let keys = MemoryKeyStore(DeviceKey(id: "kept", stage: .attested))
+        let result = try await send(signer(recorder, apple, keys))
+        XCTAssertEqual(result, .saved)
+        XCTAssertEqual(apple.attested, [first])
+        XCTAssertEqual(apple.signed, ["kept", first])
+    }
+
+    // MARK: A service that hangs
+
+    func testAnAttestationThatHangsIsLeftBehind() async throws {
+        let recorder = Recorder(challenge(1), challenge(2), saved)
+        let apple = FakeApple()
+        let keys = MemoryKeyStore()
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        let (ended, end) = AsyncStream<Void>.makeStream()
+        apple.hold = { call in
+            guard case .attest = call else { return }
+            for await _ in gate {}
+            end.finish()
+        }
+        var sender = signer(recorder, apple, keys)
+        sender.appleLimit = 0.05
+        let error = await thrown { [sender] in try await self.send(sender) }
+        XCTAssertEqual(error as? CommishError, .unavailable)
+        XCTAssertEqual(keys.key(for: appKey), DeviceKey(id: first, stage: .attested))
+
+        // Apple's late answer changes nothing.
+        open.finish()
+        for await _ in ended {}
+        for _ in 1...20 { await Task.yield() }
+        XCTAssertEqual(keys.key(for: appKey), DeviceKey(id: first, stage: .attested))
+        XCTAssertEqual(recorder.requests.count, 1)
+
+        sender.appleLimit = 30
+        let result = try await send(sender)
+        XCTAssertEqual(result, .saved)
+        XCTAssertEqual(apple.attested, [first])
+        XCTAssertEqual(paths(recorder), ["challenges", "challenges", "codes"])
+    }
+
+    func testAKeyThatHangsInTheMakingCounts() async {
+        let apple = FakeApple()
+        let keys = MemoryKeyStore()
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        apple.hold = { _ in for await _ in gate {} }
+        var sender = signer(Recorder(), apple, keys)
+        sender.appleLimit = 0.05
+        let error = await thrown { [sender] in try await self.send(sender) }
+        XCTAssertEqual(error as? CommishError, .unavailable)
+        XCTAssertNil(keys.key(for: appKey))
+        XCTAssertEqual(keys.timesMade(for: appKey).count, 1)
+        open.finish()
+    }
+
+    func testASignatureThatHangsEndsTheSendAndLetsTheNextOneIn() async throws {
+        let recorder = Recorder(challenge(1), challenge(2), challenge(3), challenge(4), registered, challenge(5), saved)
+        let apple = FakeApple()
+        let keys = registeredStore()
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        apple.hold = { call in
+            if case .assert("kept", _) = call { for await _ in gate {} }
+        }
+        var sender = signer(recorder, apple, keys)
+        sender.appleLimit = 0.05
+        for sends in 1...3 {
+            let error = await thrown { [sender] in try await self.send(sender) }
+            XCTAssertEqual(error as? CommishError, .unavailable)
+            XCTAssertEqual(recorder.requests.count, sends)
+            XCTAssertEqual(keys.key(for: appKey)?.failures, sends < 3 ? sends : nil)
+        }
+        sender.appleLimit = 30
+        let result = try await send(sender)
+        XCTAssertEqual(result, .saved)
+        XCTAssertEqual(apple.signed.last, first)
+        open.finish()
+    }
+
+    func testAppleGetsThirtySeconds() {
+        XCTAssertEqual(signer(Recorder()).appleLimit, 30)
     }
 
     #if canImport(DeviceCheck)
@@ -261,6 +538,15 @@ final class SignedSenderTests: XCTestCase {
         XCTAssertEqual(error as? CommishError, .unavailable)
         XCTAssertEqual(always.requests.count, 6)
         XCTAssertNotNil(keys.key(for: appKey))
+    }
+
+    func testALostAnswerDoesNotAllowMoreStaleSignatures() async {
+        let recorder = Recorder(
+            challenge(1), staleSignature, challenge(2), staleSignature, challenge(3), .answer(503, "{}"),
+            challenge(4), staleSignature, challenge(5), saved)
+        let error = await thrown { try await self.send(self.signer(recorder, FakeApple(), self.registeredStore())) }
+        XCTAssertEqual(error as? CommishError, .unavailable)
+        XCTAssertEqual(recorder.requests.count, 8)
     }
 
     func testARefusedSignatureGetsANewKeyOnce() async throws {
@@ -360,7 +646,7 @@ final class SignedSenderTests: XCTestCase {
         XCTAssertEqual(result, .saved)
         XCTAssertEqual(paths(recorder), ["challenges", "keys", "keys", "challenges", "codes"])
         XCTAssertEqual(apple.keysMade, 1)
-        XCTAssertEqual(keys.key(for: appKey), DeviceKey(id: first, isRegistered: true))
+        XCTAssertEqual(keys.key(for: appKey), DeviceKey(id: first, stage: .registered))
     }
 
     func testARegistrationLostOnEveryTryGoesOnToSign() async throws {
@@ -390,6 +676,65 @@ final class SignedSenderTests: XCTestCase {
         XCTAssertTrue(second is CancellationError)
     }
 
+    func testACancelledTaskSignsNothing() async {
+        let recorder = Recorder(challenge(1), saved)
+        recorder.arrived = { _ in cancelThisTask() }
+        let apple = FakeApple()
+        let keys = registeredStore()
+        let sender = signer(recorder, apple, keys)
+        let task = Task { try await sender.send(code: "TEST-7Q2KD", customerID: "c") }
+        let error = await thrown { try await task.value }
+        XCTAssertTrue(error is CancellationError)
+        XCTAssertTrue(apple.all.isEmpty)
+    }
+
+    func testACancelledTaskMakesNoKey() async {
+        // Cancelled when Commish says it doesn't have the key, just before a new one.
+        let recorder = Recorder(challenge(1), attestationRequired)
+        recorder.arrived = { if $0 == 2 { cancelThisTask() } }
+        let apple = FakeApple()
+        let sender = signer(recorder, apple, registeredStore())
+        let task = Task { try await sender.send(code: "TEST-7Q2KD", customerID: "c") }
+        let error = await thrown { try await task.value }
+        XCTAssertTrue(error is CancellationError)
+        XCTAssertEqual(apple.keysMade, 0)
+    }
+
+    func testACancelledCallTakesNoTurn() async throws {
+        let turns = Turns()
+        let task = Task {
+            cancelThisTask()
+            try await turns.take { XCTFail("It was cancelled.") }
+        }
+        let error = await thrown { try await task.value }
+        XCTAssertTrue(error is CancellationError)
+        let next = try await turns.take { true }
+        XCTAssertTrue(next)
+    }
+
+    func testTheLineKeepsItsOrder() async throws {
+        let turns = Turns()
+        let order = Notes()
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        let (started, start) = AsyncStream<Void>.makeStream()
+        let holder = Task {
+            try await turns.take {
+                start.finish()
+                for await _ in gate {}
+            }
+        }
+        for await _ in started {}
+        var waiters: [Task<Void, any Error>] = []
+        for place in 1...4 {
+            waiters.append(Task { try await turns.take { order.add("\(place)") } })
+            while await turns.line < place { await Task.yield() }
+        }
+        open.finish()
+        try await holder.value
+        for waiter in waiters { try await waiter.value }
+        XCTAssertEqual(order.all, ["1", "2", "3", "4"])
+    }
+
     func testACancelledCallLeavesTheLine() async throws {
         let turns = Turns()
         let (gate, open) = AsyncStream<Void>.makeStream()
@@ -402,7 +747,7 @@ final class SignedSenderTests: XCTestCase {
         }
         for await _ in started {}
         let waiter = Task { try await turns.take { XCTFail("It was cancelled.") } }
-        await Task.yield()
+        while await turns.line < 1 { await Task.yield() }
         waiter.cancel()
         let error = await thrown { try await waiter.value }
         XCTAssertTrue(error is CancellationError)
@@ -418,14 +763,21 @@ final class SignedSenderTests: XCTestCase {
     func testTheKeyIsKeptForItsAppKey() {
         let app = "cm_app_test_\(UUID().uuidString)"
         let store = DefaultsKeyStore()
-        defer { store.keep(nil, for: app) }
+        defer {
+            store.keep(nil, for: app)
+            UserDefaults.standard.removeObject(forKey: DefaultsKeyStore.timesName(for: app))
+        }
         XCTAssertNil(store.key(for: app))
-        for isRegistered in [false, true] {
-            let key = DeviceKey(id: first, isRegistered: isRegistered)
+        for stage in [DeviceKey.Stage.made, .attested, .registered] {
+            let key = DeviceKey(id: first, stage: stage, failures: 2)
             store.keep(key, for: app)
             XCTAssertEqual(DefaultsKeyStore().key(for: app), key)
         }
         XCTAssertNil(store.key(for: app + "2"))
+        XCTAssertEqual(store.timesMade(for: app), [])
+        let times = [Date(timeIntervalSince1970: 1_800_000_000), Date(timeIntervalSince1970: 1_800_000_060)]
+        store.keep(timesMade: times, for: app)
+        XCTAssertEqual(DefaultsKeyStore().timesMade(for: app), times)
         store.keep(nil, for: app)
         XCTAssertNil(store.key(for: app))
     }

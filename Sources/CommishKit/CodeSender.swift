@@ -12,12 +12,19 @@ struct CodeSender: Sendable {
     var keys: any KeyStore = DefaultsKeyStore()
     /// Lets one signed code through at a time.
     var turns = Turns()
+    /// Registrations an earlier send began and could not finish.
+    var started = StartedRegistrations()
+    /// What the code runs in: an app, or an extension of one.
+    var bundleURL = Bundle.main.bundleURL
     /// Called when a code goes out unsigned.
     var unsigned: @Sendable () -> Void = {}
     /// Waits before another try. Tests put their own in its place.
     var pause: @Sendable (TimeInterval) async throws -> Void = { seconds in
         try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
     }
+    /// How many seconds one call to Apple's service may take.
+    var appleLimit: TimeInterval = 30
+    var now: @Sendable () -> Date = { Date() }
 
     func send(code: String, customerID: String) async throws -> CodeResult {
         // A key of another shape is never sent anywhere.
@@ -32,11 +39,13 @@ struct CodeSender: Sendable {
         guard !typed.isEmpty, typed.utf16.count <= 64, Self.storable(typed) else { return .unknownCode }
 
         let api = API(appKey: appKey, url: apiURL, transport: transport, pause: pause)
-        guard service.isSupported else {
+        // In an app extension Apple's service can say that it is supported, and then fails.
+        guard service.isSupported, bundleURL.pathExtension != "appex" else {
             unsigned()
             return try await sendUnsigned(code: typed, customerID: customerID, api: api)
         }
-        let signed = SignedSender(api: api, service: service, keys: keys)
+        let signed = SignedSender(
+            api: api, service: service, keys: keys, started: started, appleLimit: appleLimit, now: now)
         return try await turns.take { try await signed.send(code: typed, customerID: customerID) }
     }
 

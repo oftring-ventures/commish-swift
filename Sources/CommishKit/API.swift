@@ -115,7 +115,7 @@ struct API: Sendable {
             throw response.statusCode == 422 ? CommishError.invalidRequest : CommishError.unavailable
         case 429:
             let seconds = response.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init)
-            throw CommishError.rateLimited(retryAfter: seconds.flatMap { $0 >= 0 ? $0 : nil })
+            throw CommishError.rateLimited(retryAfter: seconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil })
         case 502, 503, 504:
             return .lost
         default:

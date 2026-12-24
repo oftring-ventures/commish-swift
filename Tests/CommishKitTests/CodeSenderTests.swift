@@ -77,6 +77,9 @@ final class CodeSenderTests: XCTestCase {
             (.answer(429, "{}"), .rateLimited(retryAfter: nil)),
             (.answer(429, "{}", ["Retry-After": "soon"]), .rateLimited(retryAfter: nil)),
             (.answer(429, "{}", ["Retry-After": "-5"]), .rateLimited(retryAfter: nil)),
+            (.answer(429, "{}", ["Retry-After": "0"]), .rateLimited(retryAfter: nil)),
+            (.answer(429, "{}", ["Retry-After": "inf"]), .rateLimited(retryAfter: nil)),
+            (.answer(429, "{}", ["Retry-After": "nan"]), .rateLimited(retryAfter: nil)),
             (.answer(500, "{}"), .unavailable),
             (.answer(404, "Not found"), .unavailable),
             (.answer(200, #"{"data":{"status":"paused"}}"#), .unavailable),
@@ -131,6 +134,17 @@ final class CodeSenderTests: XCTestCase {
         let result = try await sender(recorder).send(code: "TEST-7Q2KD", customerID: "c")
         XCTAssertEqual(result, .unknownCode)
         XCTAssertEqual(recorder.requests.count, 3)
+    }
+
+    func testACancelledTaskDoesNotTryAgain() async {
+        let recorder = Recorder(.answer(503, "{}"), saved)
+        var sender = sender(recorder)
+        // The pause ends as usual, so only a look at the task itself can stop it.
+        sender.pause = { _ in cancelThisTask() }
+        let task = Task { [sender] in try await sender.send(code: "TEST-7Q2KD", customerID: "c") }
+        let error = await thrown { try await task.value }
+        XCTAssertTrue(error is CancellationError)
+        XCTAssertEqual(recorder.requests.count, 1)
     }
 
     func testCancellingStopsIt() async {

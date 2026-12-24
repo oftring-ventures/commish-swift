@@ -22,6 +22,8 @@ enum AttestFailure: Error {
     case busy
     /// The device doesn't have the key or can't use it.
     case keyGone
+    /// The service did not answer within the limit. What it did is not known.
+    case timedOut
     case other
 }
 
