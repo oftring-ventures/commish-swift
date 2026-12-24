@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Commish in an iPhone app: saves the partner's code a customer typed.
 ///
@@ -37,6 +38,9 @@ public enum Commish {
     /// Capitals and spaces around the code don't matter. The answer is ``CodeResult/saved``
     /// only when Commish has the code for that customer. Anything that kept the code from
     /// being sent or saved is thrown as a ``CommishError``.
+    ///
+    /// An iPhone or iPad signs the code with a key Apple vouches for. A simulator can't:
+    /// its code goes unsigned and counts in Test only.
     @discardableResult
     public static func sendCode(_ code: String) async throws -> CodeResult {
         let (sender, customerID) = try state.ready()
@@ -68,8 +72,13 @@ public enum CommishError: Error, Sendable, Equatable {
     case invalidRequest
     /// Too many codes were sent. `retryAfter` is how many seconds to wait, when Commish said so.
     case rateLimited(retryAfter: TimeInterval?)
-    /// Commish could not be reached, or could not save the code. Sending it again is safe.
+    /// Commish or Apple's service could not be reached, or Commish could not save the code.
+    /// Sending it again is safe.
     case unavailable
+    /// Commish could not confirm that Apple vouches for this copy of the app, so the code
+    /// was not saved. This happens on altered devices and in copies that were not installed
+    /// with Xcode, TestFlight or the App Store. Trying again will not help.
+    case attestationRefused
 }
 
 extension CommishError: LocalizedError {
@@ -86,7 +95,11 @@ extension CommishError: LocalizedError {
         case .rateLimited:
             return "Too many codes were sent. Try again in a few minutes."
         case .unavailable:
-            return "Commish could not be reached. Try again."
+            return "Commish or Apple's service could not be reached. Try again."
+        case .attestationRefused:
+            return "Commish could not confirm that Apple vouches for this copy of the app, so the code "
+                + "was not saved. Install the app with Xcode, TestFlight or the App Store on a device "
+                + "that is not altered."
         }
     }
 }
@@ -96,12 +109,37 @@ final class State: @unchecked Sendable {
     private let lock = NSLock()
     private var sender: CodeSender?
     private var customerID: String?
+    private var unsignedNoteSent = false
+    /// Shared by every sender, so configuring again never lets two codes sign at once.
+    private let turns = Turns()
 
-    func configure(appKey: String, apiURL: URL, transport: any Transport) {
-        let sender = CodeSender(appKey: appKey, apiURL: apiURL, transport: transport)
+    static let unsignedNote =
+        "Commish: this device can't sign a code (a simulator can't). The code was sent unsigned "
+        + "and counts in Test only. Use an iPhone to finish."
+
+    func configure(
+        appKey: String, apiURL: URL, transport: any Transport,
+        service: any AttestService = AppleAttestService(), keys: any KeyStore = DefaultsKeyStore(),
+        note: @escaping @Sendable (String) -> Void = { text in
+            Logger(subsystem: "sh.commish.CommishKit", category: "codes").notice("\(text, privacy: .public)")
+        }
+    ) {
+        let sender = CodeSender(
+            appKey: appKey, apiURL: apiURL, transport: transport, service: service, keys: keys, turns: turns,
+            unsigned: { [weak self] in
+                if self?.isFirstUnsigned() == true { note(Self.unsignedNote) }
+            })
         lock.lock()
         defer { lock.unlock() }
         self.sender = sender
+    }
+
+    /// True once per process: the note about unsigned codes is said once.
+    private func isFirstUnsigned() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        defer { unsignedNoteSent = true }
+        return !unsignedNoteSent
     }
 
     func setCustomerID(_ id: String?) {
@@ -125,5 +163,6 @@ final class State: @unchecked Sendable {
         defer { lock.unlock() }
         sender = nil
         customerID = nil
+        unsignedNoteSent = false
     }
 }

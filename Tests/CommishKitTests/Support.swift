@@ -67,7 +67,9 @@ let saved = Recorder.Reply.answer(200, #"{"data":{"status":"saved"}}"#)
 let unknown = Recorder.Reply.answer(200, #"{"data":{"status":"unknown_code"}}"#)
 
 func sender(_ recorder: Recorder, key: String = appKey, pauses: Pauses = Pauses()) -> CodeSender {
-    var sender = CodeSender(appKey: key, apiURL: Commish.productionAPI, transport: recorder)
+    var sender = CodeSender(
+        appKey: key, apiURL: Commish.productionAPI, transport: recorder, service: UnsupportedDevice(),
+        keys: MemoryKeyStore())
     sender.pause = { pauses.add($0) }
     return sender
 }
@@ -82,3 +84,130 @@ func thrown<T>(_ body: () async throws -> T, file: StaticString = #filePath, lin
         return error
     }
 }
+
+/// Stands in for Apple's service: does what its lists say and keeps every call.
+final class FakeApple: AttestService, @unchecked Sendable {
+    enum Call: Equatable {
+        case generate(String)
+        case attest(String, Data)
+        case assert(String, Data)
+    }
+
+    let isSupported = true
+    private let lock = NSLock()
+    private var made = 0
+    private var calls: [Call] = []
+    private var attestFailures: [AttestFailure?]
+    private var assertFailures: [AttestFailure?]
+
+    /// Each list says how the next calls fail. `nil`, and every call after the list, succeeds.
+    init(attest: [AttestFailure?] = [], assert: [AttestFailure?] = []) {
+        attestFailures = attest
+        assertFailures = assert
+    }
+
+    private func locked<T>(_ body: () throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
+    }
+
+    var all: [Call] { locked { calls } }
+    var keysMade: Int { locked { made } }
+    var attested: [String] { all.compactMap { if case let .attest(id, _) = $0 { return id } else { return nil } } }
+    var signed: [String] { all.compactMap { if case let .assert(id, _) = $0 { return id } else { return nil } } }
+
+    /// The ID of the first, second, … key: base64 of 32 bytes, as Apple's are.
+    static func keyID(_ number: Int) -> String { Data(repeating: UInt8(number), count: 32).base64EncodedString() }
+
+    func generateKey() async throws -> String {
+        locked {
+            made += 1
+            calls.append(.generate(Self.keyID(made)))
+            return Self.keyID(made)
+        }
+    }
+
+    func attestKey(_ id: String, clientDataHash: Data) async throws -> Data {
+        // Lets another call in, as the real service does.
+        await Task.yield()
+        return try locked {
+            calls.append(.attest(id, clientDataHash))
+            if !attestFailures.isEmpty, let failure = attestFailures.removeFirst() { throw failure }
+            return Data("attestation of \(id)".utf8)
+        }
+    }
+
+    func generateAssertion(_ id: String, clientDataHash: Data) async throws -> Data {
+        await Task.yield()
+        return try locked {
+            calls.append(.assert(id, clientDataHash))
+            if !assertFailures.isEmpty, let failure = assertFailures.removeFirst() { throw failure }
+            return Data("assertion \(calls.count)".utf8)
+        }
+    }
+}
+
+/// A device that can't sign, such as a simulator.
+struct UnsupportedDevice: AttestService {
+    let isSupported = false
+    func generateKey() async throws -> String { throw AttestFailure.other }
+    func attestKey(_ id: String, clientDataHash: Data) async throws -> Data { throw AttestFailure.other }
+    func generateAssertion(_ id: String, clientDataHash: Data) async throws -> Data { throw AttestFailure.other }
+}
+
+/// A key store that lasts as long as the test.
+final class MemoryKeyStore: KeyStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var kept: [String: DeviceKey]
+
+    init(_ key: DeviceKey? = nil) { kept = key.map { [appKey: $0] } ?? [:] }
+
+    func key(for appKey: String) -> DeviceKey? {
+        lock.lock()
+        defer { lock.unlock() }
+        return kept[appKey]
+    }
+
+    func keep(_ key: DeviceKey?, for appKey: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        kept[appKey] = key
+    }
+}
+
+/// Keeps the notes a developer would read.
+final class Notes: @unchecked Sendable {
+    private let lock = NSLock()
+    private var said: [String] = []
+
+    var all: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return said
+    }
+
+    func add(_ text: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        said.append(text)
+    }
+}
+
+/// The nth one-time number: 43 characters.
+func number(_ n: Int) -> String {
+    let digits = String(n)
+    return "Num_-" + String(repeating: "0", count: 38 - digits.count) + digits
+}
+
+func challenge(_ n: Int) -> Recorder.Reply { .answer(200, #"{"data":{"challenge":"\#(number(n))"}}"#) }
+
+func refusal(_ status: Int, _ code: String) -> Recorder.Reply {
+    .answer(status, #"{"error":{"code":"\#(code)","message":"No."}}"#)
+}
+
+let registered = Recorder.Reply.answer(200, #"{"data":{"status":"registered"}}"#)
+let attestationRefused = refusal(422, "attestation_refused")
+let attestationRequired = refusal(409, "attestation_required")
+let staleSignature = refusal(409, "stale_signature")
+let signatureRefused = refusal(422, "signature_refused")

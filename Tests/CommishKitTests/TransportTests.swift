@@ -57,7 +57,7 @@ final class TransportTests: XCTestCase {
         configuration.protocolClasses = [StubProtocol.self]
         let sender = CodeSender(
             appKey: appKey, apiURL: URL(string: "https://app.commish.test/api/v1")!,
-            transport: URLSessionTransport(configuration: configuration))
+            transport: URLSessionTransport(configuration: configuration), service: UnsupportedDevice())
 
         let result = try await sender.send(code: "TEST-7Q2KD", customerID: "customer_1")
 

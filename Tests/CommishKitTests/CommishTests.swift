@@ -7,7 +7,54 @@ final class CommishTests: XCTestCase {
     override func tearDown() { Commish.state.reset() }
 
     private func configure(_ recorder: Recorder, key: String = appKey) {
-        Commish.state.configure(appKey: key, apiURL: Commish.productionAPI, transport: recorder)
+        Commish.state.configure(
+            appKey: key, apiURL: Commish.productionAPI, transport: recorder, service: UnsupportedDevice(),
+            keys: MemoryKeyStore(), note: { _ in })
+    }
+
+    func testAnUnsignedCodeIsNotedOncePerProcess() async throws {
+        let notes = Notes()
+        let recorder = Recorder(saved, saved, saved)
+        func configure() {
+            Commish.state.configure(
+                appKey: appKey, apiURL: Commish.productionAPI, transport: recorder, service: UnsupportedDevice(),
+                keys: MemoryKeyStore(), note: { notes.add($0) })
+        }
+        configure()
+        Commish.setCustomerID("customer_1")
+        try await Commish.sendCode("  ")
+        XCTAssertTrue(notes.all.isEmpty)
+
+        try await Commish.sendCode("TEST-7Q2KD")
+        try await Commish.sendCode("TEST-7Q2KD")
+        configure()
+        try await Commish.sendCode("TEST-7Q2KD")
+
+        XCTAssertEqual(notes.all, [State.unsignedNote])
+        XCTAssertEqual(recorder.requests.count, 3)
+        for request in recorder.requests {
+            XCTAssertEqual(
+                try JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? [String: String],
+                ["code": "TEST-7Q2KD", "customerId": "customer_1"])
+        }
+    }
+
+    func testADeviceThatCanSignSignsAndNotesNothing() async throws {
+        let notes = Notes()
+        let recorder = Recorder(challenge(1), registered, challenge(2), saved, challenge(3), saved)
+        let apple = FakeApple()
+        let keys = MemoryKeyStore()
+        Commish.setCustomerID("customer_1")
+        // Configuring again keeps the key.
+        for _ in 1...2 {
+            Commish.state.configure(
+                appKey: appKey, apiURL: Commish.productionAPI, transport: recorder, service: apple, keys: keys,
+                note: { notes.add($0) })
+            try await Commish.sendCode("TEST-7Q2KD")
+        }
+        XCTAssertEqual(recorder.requests.count, 6)
+        XCTAssertEqual(apple.keysMade, 1)
+        XCTAssertTrue(notes.all.isEmpty)
     }
 
     func testACodeNeedsTheKeyFirst() async {
@@ -70,12 +117,14 @@ final class CommishTests: XCTestCase {
         let ready = try? Commish.state.ready()
         XCTAssertEqual(ready?.0.apiURL, Commish.productionAPI)
         XCTAssertTrue(ready?.0.transport is URLSessionTransport)
+        XCTAssertTrue(ready?.0.service is AppleAttestService)
+        XCTAssertTrue(ready?.0.keys is DefaultsKeyStore)
     }
 
     func testEveryErrorSaysWhatToDo() {
         let errors: [CommishError] = [
             .notConfigured, .customerIDMissing, .invalidAppKey, .invalidRequest, .rateLimited(retryAfter: 600),
-            .unavailable,
+            .unavailable, .attestationRefused,
         ]
         let words = errors.map(\.localizedDescription)
         XCTAssertEqual(Set(words).count, errors.count)
