@@ -486,8 +486,144 @@ final class SignedSenderTests: XCTestCase {
         open.finish()
     }
 
-    func testAppleGetsThirtySeconds() {
+    func testAppleGetsThirtySecondsAndASendSixty() {
         XCTAssertEqual(signer(Recorder()).appleLimit, 30)
+        XCTAssertEqual(signer(Recorder()).sendLimit, 60)
+    }
+
+    // MARK: The limit of one send
+
+    func testASendThatTakesTooLongEndsAndTheNextOneRuns() async throws {
+        let recorder = Recorder(challenge(1), saved, challenge(2), saved)
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        // The first code's answer comes too late, and the request can't be stopped.
+        recorder.hold = { if $0 == 2 { for await _ in gate {} } }
+        let keys = registeredStore()
+        var sender = signer(recorder, FakeApple(), keys)
+        sender.sendLimit = 0.3
+        let first = Task { [sender] in try await sender.send(code: "TEST-7Q2KD", customerID: "c") }
+        while recorder.requests.count < 2 { await Task.yield() }
+        let second = Task { [sender] in try await sender.send(code: "TEST-7Q2KD", customerID: "c") }
+
+        let error = await thrown { try await first.value }
+        XCTAssertEqual(error as? CommishError, .unavailable)
+        let result = try await second.value
+        XCTAssertEqual(result, .saved)
+        XCTAssertEqual(recorder.requests.count, 4)
+        XCTAssertEqual(keys.key(for: appKey), DeviceKey(id: "kept", stage: .registered))
+        open.finish()
+    }
+
+    func testTheLimitDoesNotStartInTheLine() async throws {
+        let recorder = Recorder(challenge(1), saved)
+        var sender = signer(recorder, FakeApple(), registeredStore())
+        sender.sendLimit = 0.3
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        let (started, start) = AsyncStream<Void>.makeStream()
+        let turns = sender.turns
+        let holder = Task {
+            try await turns.take {
+                start.finish()
+                for await _ in gate {}
+            }
+        }
+        for await _ in started {}
+        let waiter = Task { [sender] in try await sender.send(code: "TEST-7Q2KD", customerID: "c") }
+        while await turns.line < 1 { await Task.yield() }
+        try await Task.sleep(nanoseconds: 400_000_000)
+        open.finish()
+        try await holder.value
+        let result = try await waiter.value
+        XCTAssertEqual(result, .saved)
+    }
+
+    func testNothingStartsWithoutTimeLeft() async {
+        for keys in [MemoryKeyStore(), registeredStore()] {
+            let recorder = Recorder()
+            let apple = FakeApple()
+            var sender = signer(recorder, apple, keys)
+            sender.sendLimit = 0
+            let error = await thrown { [sender] in try await self.send(sender) }
+            XCTAssertEqual(error as? CommishError, .unavailable)
+            XCTAssertTrue(recorder.requests.isEmpty)
+            XCTAssertTrue(apple.all.isEmpty)
+        }
+    }
+
+    func testAPauseThatOutlastsTheSendEndsIt() async {
+        let recorder = Recorder(.answer(503, "{}"), challenge(1), saved)
+        let pauses = Pauses()
+        var sender = signer(recorder, FakeApple(), registeredStore(), pauses: pauses)
+        sender.sendLimit = 0.4
+        let error = await thrown { [sender] in try await self.send(sender) }
+        XCTAssertEqual(error as? CommishError, .unavailable)
+        XCTAssertEqual(recorder.requests.count, 1)
+        XCTAssertTrue(pauses.all.isEmpty)
+    }
+
+    func testAnAttestationCutShortByTheLimitIsNotAskedForAgain() async throws {
+        let recorder = Recorder(challenge(1), challenge(2), saved)
+        let apple = FakeApple()
+        let keys = MemoryKeyStore()
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        apple.hold = { if case .attest = $0 { for await _ in gate {} } }
+        var sender = signer(recorder, apple, keys)
+        sender.sendLimit = 0.2
+        let error = await thrown { [sender] in try await self.send(sender) }
+        XCTAssertEqual(error as? CommishError, .unavailable)
+        XCTAssertEqual(keys.key(for: appKey), DeviceKey(id: first, stage: .attested))
+        open.finish()
+
+        sender.sendLimit = 60
+        let result = try await send(sender)
+        XCTAssertEqual(result, .saved)
+        XCTAssertEqual(apple.attested, [first])
+    }
+
+    func testARegistrationCutShortByTheLimitMayHaveArrived() async throws {
+        let recorder = Recorder(challenge(1), registered, attestationRefused, challenge(2), saved)
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        recorder.hold = { if $0 == 2 { for await _ in gate {} } }
+        let apple = FakeApple()
+        let keys = MemoryKeyStore()
+        var sender = signer(recorder, apple, keys)
+        sender.sendLimit = 0.2
+        let error = await thrown { [sender] in try await self.send(sender) }
+        XCTAssertEqual(error as? CommishError, .unavailable)
+        XCTAssertEqual(keys.key(for: appKey), DeviceKey(id: first, stage: .attested))
+        open.finish()
+
+        sender.sendLimit = 60
+        let result = try await send(sender)
+        XCTAssertEqual(result, .saved)
+        XCTAssertEqual(apple.keysMade, 1)
+        XCTAssertEqual(paths(recorder), ["challenges", "keys", "keys", "challenges", "codes"])
+    }
+
+    func testASignatureCutShortByTheLimitDoesNotCountAgainstTheKey() async {
+        let apple = FakeApple()
+        let keys = registeredStore()
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        apple.hold = { _ in for await _ in gate {} }
+        var sender = signer(Recorder(challenge(1)), apple, keys)
+        sender.sendLimit = 0.2
+        let error = await thrown { [sender] in try await self.send(sender) }
+        XCTAssertEqual(error as? CommishError, .unavailable)
+        XCTAssertEqual(apple.signed, ["kept"])
+        XCTAssertEqual(keys.key(for: appKey), DeviceKey(id: "kept", stage: .registered))
+        open.finish()
+    }
+
+    func testCancellingStopsARequestInFlight() async {
+        let transport = SlowTransport()
+        let sender = CodeSender(
+            appKey: appKey, apiURL: Commish.productionAPI, transport: transport, service: UnsupportedDevice())
+        let task = Task { [sender] in try await sender.send(code: "TEST-7Q2KD", customerID: "c") }
+        while !transport.isAsked { await Task.yield() }
+        task.cancel()
+        let error = await thrown { try await task.value }
+        XCTAssertTrue(error is CancellationError)
+        XCTAssertTrue(transport.wasStopped)
     }
 
     #if canImport(DeviceCheck)
@@ -678,12 +814,12 @@ final class SignedSenderTests: XCTestCase {
 
     func testACancelledTaskSignsNothing() async {
         let recorder = Recorder(challenge(1), saved)
-        recorder.arrived = { _ in cancelThisTask() }
+        let task = Cancellable<CodeResult>()
+        recorder.arrived = { _ in task.cancel() }
         let apple = FakeApple()
         let keys = registeredStore()
         let sender = signer(recorder, apple, keys)
-        let task = Task { try await sender.send(code: "TEST-7Q2KD", customerID: "c") }
-        let error = await thrown { try await task.value }
+        let error = await thrown { try await task.run { try await sender.send(code: "TEST-7Q2KD", customerID: "c") } }
         XCTAssertTrue(error is CancellationError)
         XCTAssertTrue(apple.all.isEmpty)
     }
@@ -691,11 +827,11 @@ final class SignedSenderTests: XCTestCase {
     func testACancelledTaskMakesNoKey() async {
         // Cancelled when Commish says it doesn't have the key, just before a new one.
         let recorder = Recorder(challenge(1), attestationRequired)
-        recorder.arrived = { if $0 == 2 { cancelThisTask() } }
+        let task = Cancellable<CodeResult>()
+        recorder.arrived = { if $0 == 2 { task.cancel() } }
         let apple = FakeApple()
         let sender = signer(recorder, apple, registeredStore())
-        let task = Task { try await sender.send(code: "TEST-7Q2KD", customerID: "c") }
-        let error = await thrown { try await task.value }
+        let error = await thrown { try await task.run { try await sender.send(code: "TEST-7Q2KD", customerID: "c") } }
         XCTAssertTrue(error is CancellationError)
         XCTAssertEqual(apple.keysMade, 0)
     }

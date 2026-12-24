@@ -7,6 +7,8 @@ struct API: Sendable {
     let transport: any Transport
     /// Waits before another try.
     let pause: @Sendable (TimeInterval) async throws -> Void
+    /// When the send this is for must have ended.
+    let deadline: Deadline
 
     /// How long to wait before the second and the third try.
     static let pauses: [TimeInterval] = [0.5, 2]
@@ -37,9 +39,17 @@ struct API: Sendable {
         case lost
     }
 
+    /// Throws when the task is cancelled or the send has no time left. Asked before every
+    /// request and every call to Apple.
+    func checkMayGoOn() throws {
+        try Task.checkCancellation()
+        guard deadline.left > 0 else { throw CommishError.unavailable }
+    }
+
     /// Sends one request once. `expecting` names the refusals the caller handles; every
     /// other one is thrown as a ``CommishError``.
     func post(_ path: String, body: Data?, expecting: Set<Refusal> = []) async throws -> Reply {
+        try checkMayGoOn()
         var request = URLRequest(url: url.appendingPathComponent(path))
         request.httpMethod = "POST"
         request.setValue("Bearer \(appKey)", forHTTPHeaderField: "Authorization")
@@ -52,7 +62,9 @@ struct API: Sendable {
         request.cachePolicy = .reloadIgnoringLocalCacheData
 
         do {
-            let (data, response) = try await transport.send(request)
+            let (data, response) = try await withLimit(deadline.left, stopping: true) { [transport, request] in
+                try await transport.send(request)
+            }
             return try Self.read(data, response, expecting)
         } catch let error as CommishError {
             throw error
@@ -74,9 +86,11 @@ struct API: Sendable {
     ) async throws -> T? {
         var attempt = 0
         while true {
-            try Task.checkCancellation()
+            try checkMayGoOn()
             if let answer = try await once(attempt) { return answer }
             guard attempt < pauses.count else { return nil }
+            // Nothing could start after a pause that outlasts the send.
+            guard pauses[attempt] < deadline.left else { throw CommishError.unavailable }
             try await pause(pauses[attempt])
             attempt += 1
         }

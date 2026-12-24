@@ -39,6 +39,9 @@ public enum Commish {
     /// only when Commish has the code for that customer. Anything that kept the code from
     /// being sent or saved is thrown as a ``CommishError``.
     ///
+    /// Codes are sent one at a time, so a call can wait for earlier ones. Each takes at most
+    /// a minute, and then throws ``CommishError/unavailable``.
+    ///
     /// Cancelling the task throws `CancellationError`. The code may already have been saved
     /// by then. Sending it again is safe.
     ///

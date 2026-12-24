@@ -84,10 +84,10 @@ struct SignedSender: Sendable {
     private func newKey() async throws -> DeviceKey {
         let recent = keys.timesMade(for: api.appKey).filter { isRecent($0, Self.keyWindow) }
         guard recent.count < Self.keysPerWindow else { throw CommishError.unavailable }
-        try Task.checkCancellation()
+        try api.checkMayGoOn()
         let id: String
         do {
-            id = try await withLimit(appleLimit) { [service] in try await service.generateKey() }
+            id = try await withLimit(appleTime.seconds) { [service] in try await service.generateKey() }
         } catch {
             // One that came too late was made all the same.
             if case AttestFailure.timedOut = error { keys.keep(timesMade: recent + [now()], for: api.appKey) }
@@ -97,6 +97,13 @@ struct SignedSender: Sendable {
         keys.keep(key, for: api.appKey)
         keys.keep(timesMade: recent + [now()], for: api.appKey)
         return key
+    }
+
+    /// How long a call to Apple may take now, and whether that is the whole limit or only
+    /// what is left of the send.
+    private var appleTime: (seconds: TimeInterval, isWhole: Bool) {
+        let left = api.deadline.left
+        return left < appleLimit ? (left, false) : (appleLimit, true)
     }
 
     private func forgetKey() {
@@ -115,7 +122,7 @@ struct SignedSender: Sendable {
         let hash = Self.sha256(Data(number.utf8))
         let attestation: Data? = try await api.trying(pauses: Self.applePauses) { _ in
             do {
-                return try await withLimit(appleLimit) { [service] in
+                return try await withLimit(appleTime.seconds) { [service] in
                     try await service.attestKey(id, clientDataHash: hash)
                 }
             } catch AttestFailure.busy {
@@ -229,16 +236,18 @@ struct SignedSender: Sendable {
     }
 
     private func assertion(_ keyID: String, over clientData: Data) async throws -> Data {
-        try Task.checkCancellation()
+        try api.checkMayGoOn()
+        let time = appleTime
         do {
-            return try await withLimit(appleLimit) { [service] in
+            return try await withLimit(time.seconds) { [service] in
                 try await service.generateAssertion(keyID, clientDataHash: Self.sha256(clientData))
             }
         } catch AttestFailure.keyGone {
             throw KeyFailure.gone
         } catch AttestFailure.timedOut {
-            // This send has waited long enough. A key left behind here is replaced by the next.
-            if failure(of: keyID) is KeyFailure { forgetKey() }
+            // This send has waited long enough. A key left behind here is replaced by the
+            // next. A call that the send's own end cut short says nothing about the key.
+            if time.isWhole, failure(of: keyID) is KeyFailure { forgetKey() }
             throw CommishError.unavailable
         } catch {
             throw failure(of: keyID)

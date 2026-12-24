@@ -18,6 +18,8 @@ final class Recorder: Transport, @unchecked Sendable {
     private var sent: [URLRequest] = []
     /// Runs when a request arrives, with how many there are now.
     var arrived: (@Sendable (Int) -> Void)?
+    /// Holds an answer up for as long as it runs, cancelled or not.
+    var hold: (@Sendable (Int) async -> Void)?
 
     init(_ replies: Reply...) { self.replies = replies }
 
@@ -34,7 +36,9 @@ final class Recorder: Transport, @unchecked Sendable {
             sent.append(request)
             return replies.isEmpty ? .failure(.unknown) : replies.removeFirst()
         }()
-        arrived?(requests.count)
+        let count = requests.count
+        arrived?(count)
+        await hold?(count)
         switch reply {
         case let .answer(status, body, headers):
             let response = HTTPURLResponse(
@@ -222,6 +226,35 @@ final class Clock: @unchecked Sendable {
     }
 }
 
+/// A task that a test's own hooks can cancel. It starts once they can.
+final class Cancellable<T: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<T, any Error>?
+
+    func cancel() {
+        lock.lock()
+        defer { lock.unlock() }
+        task?.cancel()
+    }
+
+    func run(_ work: @escaping @Sendable () async throws -> T) async throws -> T {
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        let task = Task {
+            for await _ in gate {}
+            return try await work()
+        }
+        set(task)
+        open.finish()
+        return try await task.value
+    }
+
+    private func set(_ task: Task<T, any Error>) {
+        lock.lock()
+        defer { lock.unlock() }
+        self.task = task
+    }
+}
+
 /// Cancels the task that runs this, which goes on until it looks.
 func cancelThisTask() { withUnsafeCurrentTask { $0?.cancel() } }
 
@@ -260,3 +293,28 @@ let attestationRefused = refusal(422, "attestation_refused")
 let attestationRequired = refusal(409, "attestation_required")
 let staleSignature = refusal(409, "stale_signature")
 let signatureRefused = refusal(422, "signature_refused")
+
+/// A transport that never answers, and stops when it is cancelled as a real session does.
+final class SlowTransport: Transport, @unchecked Sendable {
+    private let lock = NSLock()
+    private var asked = false
+    private var stopped = false
+
+    var isAsked: Bool { locked { asked } }
+    var wasStopped: Bool { locked { stopped } }
+
+    private func locked<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        locked { asked = true }
+        do { try await Task.sleep(nanoseconds: 20_000_000_000) } catch {
+            locked { stopped = true }
+            throw URLError(.cancelled)
+        }
+        throw URLError(.timedOut)
+    }
+}

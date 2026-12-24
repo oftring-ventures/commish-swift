@@ -24,6 +24,8 @@ struct CodeSender: Sendable {
     }
     /// How many seconds one call to Apple's service may take.
     var appleLimit: TimeInterval = 30
+    /// How many seconds one send may take in all, once it has its turn.
+    var sendLimit: TimeInterval = 60
     var now: @Sendable () -> Date = { Date() }
 
     func send(code: String, customerID: String) async throws -> CodeResult {
@@ -38,15 +40,22 @@ struct CodeSender: Sendable {
         let typed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !typed.isEmpty, typed.utf16.count <= 64, Self.storable(typed) else { return .unknownCode }
 
-        let api = API(appKey: appKey, url: apiURL, transport: transport, pause: pause)
         // In an app extension Apple's service can say that it is supported, and then fails.
         guard service.isSupported, bundleURL.pathExtension != "appex" else {
             unsigned()
-            return try await sendUnsigned(code: typed, customerID: customerID, api: api)
+            return try await sendUnsigned(code: typed, customerID: customerID, api: api())
         }
-        let signed = SignedSender(
-            api: api, service: service, keys: keys, started: started, appleLimit: appleLimit, now: now)
-        return try await turns.take { try await signed.send(code: typed, customerID: customerID) }
+        return try await turns.take {
+            // The send's time starts here, and not while it waited for its turn.
+            let signed = SignedSender(
+                api: api(), service: service, keys: keys, started: started, appleLimit: appleLimit, now: now)
+            return try await signed.send(code: typed, customerID: customerID)
+        }
+    }
+
+    /// The API for one send, whose time starts now.
+    private func api() -> API {
+        API(appKey: appKey, url: apiURL, transport: transport, pause: pause, deadline: Deadline(in: sendLimit))
     }
 
     private struct Body: Encodable {
