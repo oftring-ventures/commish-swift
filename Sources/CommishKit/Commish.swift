@@ -1,0 +1,129 @@
+import Foundation
+
+/// Commish in an iPhone app: saves the partner's code a customer typed.
+///
+/// ```swift
+/// Commish.configure(appKey: "cm_app_…")              // once, when the app starts
+/// Commish.setCustomerID(Purchases.shared.appUserID)  // the ID a purchase will carry
+/// let result = try await Commish.sendCode(typed)     // .saved or .unknownCode
+/// ```
+public enum Commish {
+    /// Sets the app key. Call it once when the app starts.
+    ///
+    /// The key is the one your Commish dashboard shows for this app. It is not a secret:
+    /// it ships inside the app.
+    public static func configure(appKey: String) {
+        configure(appKey: appKey, apiURL: productionAPI)
+    }
+
+    /// Sets the app key and the address of Commish's API.
+    ///
+    /// Use ``configure(appKey:)`` in your app. This one is for Commish's own tests.
+    public static func configure(appKey: String, apiURL: URL) {
+        state.configure(appKey: appKey, apiURL: apiURL, transport: URLSessionTransport())
+    }
+
+    /// Names the customer: the ID a purchase will carry, which is the app user ID you
+    /// give RevenueCat (`Purchases.shared.appUserID`).
+    ///
+    /// Set it before a code is sent, and again when somebody signs in or out. `nil`
+    /// clears it. The ID is sent exactly as given.
+    public static func setCustomerID(_ id: String?) {
+        state.setCustomerID(id)
+    }
+
+    /// Sends a code a customer typed, for the customer named with ``setCustomerID(_:)``.
+    ///
+    /// Capitals and spaces around the code don't matter. The answer is ``CodeResult/saved``
+    /// only when Commish has the code for that customer. Anything that kept the code from
+    /// being sent or saved is thrown as a ``CommishError``.
+    @discardableResult
+    public static func sendCode(_ code: String) async throws -> CodeResult {
+        let (sender, customerID) = try state.ready()
+        return try await sender.send(code: code, customerID: customerID)
+    }
+
+    static let productionAPI = URL(string: "https://app.commish.sh/api/v1")!
+    static let state = State()
+}
+
+/// What Commish answered about a code.
+public enum CodeResult: Sendable, Equatable {
+    /// Commish has the code for this customer.
+    case saved
+    /// Nobody has this code, or it can't be used.
+    case unknownCode
+}
+
+/// Why a code could not be sent or saved.
+public enum CommishError: Error, Sendable, Equatable {
+    /// ``Commish/configure(appKey:)`` has not been called.
+    case notConfigured
+    /// No customer is named: call ``Commish/setCustomerID(_:)`` first.
+    case customerIDMissing
+    /// The app key is not one Commish knows. Copy it again from your dashboard.
+    case invalidAppKey
+    /// Commish refused the request: the customer ID is longer than 255 characters or
+    /// holds text that can't be stored.
+    case invalidRequest
+    /// Too many codes were sent. `retryAfter` is how many seconds to wait, when Commish said so.
+    case rateLimited(retryAfter: TimeInterval?)
+    /// Commish could not be reached, or could not save the code. Sending it again is safe.
+    case unavailable
+}
+
+extension CommishError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .notConfigured:
+            return "Commish.configure(appKey:) has not been called."
+        case .customerIDMissing:
+            return "No customer is named. Call Commish.setCustomerID(_:) first."
+        case .invalidAppKey:
+            return "The app key is not one Commish knows."
+        case .invalidRequest:
+            return "Commish refused the request. Check the customer ID."
+        case .rateLimited:
+            return "Too many codes were sent. Try again in a few minutes."
+        case .unavailable:
+            return "Commish could not be reached. Try again."
+        }
+    }
+}
+
+/// What ``Commish`` was told so far. One per process, safe from any thread.
+final class State: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sender: CodeSender?
+    private var customerID: String?
+
+    func configure(appKey: String, apiURL: URL, transport: any Transport) {
+        let sender = CodeSender(appKey: appKey, apiURL: apiURL, transport: transport)
+        lock.lock()
+        defer { lock.unlock() }
+        self.sender = sender
+    }
+
+    func setCustomerID(_ id: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        customerID = id
+    }
+
+    func ready() throws -> (CodeSender, String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let sender else { throw CommishError.notConfigured }
+        guard let customerID, !customerID.allSatisfy(\.isWhitespace) else {
+            throw CommishError.customerIDMissing
+        }
+        return (sender, customerID)
+    }
+
+    func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        sender = nil
+        customerID = nil
+    }
+}
