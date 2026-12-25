@@ -83,7 +83,7 @@ final class SignedSenderTests: XCTestCase {
         let bytes = try signedBytes(recorder.requests[3])
         XCTAssertEqual(
             try JSONSerialization.jsonObject(with: bytes) as? [String: String],
-            ["challenge": number(2), "code": "TEST-7Q2KD", "customerId": " customer_1"])
+            ["appKey": appKey, "challenge": number(2), "code": "TEST-7Q2KD", "customerId": " customer_1"])
         XCTAssertEqual(
             apple.all,
             [.generate(first), .attest(first, hash(Data(number(1).utf8))), .assert(first, hash(bytes))])

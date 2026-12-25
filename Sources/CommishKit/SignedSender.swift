@@ -187,7 +187,10 @@ struct SignedSender: Sendable {
 
     // MARK: The code
 
+    /// The app key is signed with the rest, so that nobody can pass a request on as
+    /// another app's.
     private struct ClientData: Encodable {
+        let appKey: String
         let challenge: String
         let code: String
         let customerId: String
@@ -206,7 +209,8 @@ struct SignedSender: Sendable {
         let result: CodeResult? = try await api.trying { _ in
             while true {
                 let clientData = try JSONEncoder().encode(
-                    ClientData(challenge: try await challenge(), code: code, customerId: customerID))
+                    ClientData(
+                        appKey: api.appKey, challenge: try await challenge(), code: code, customerId: customerID))
                 let body = try JSONEncoder().encode(
                     SignedBody(
                         keyId: keyID, assertion: try await assertion(keyID, over: clientData).base64EncodedString(),
