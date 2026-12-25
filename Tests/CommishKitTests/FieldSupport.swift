@@ -8,6 +8,8 @@ final class Answers: @unchecked Sendable {
     private var sent: [String] = []
     private var ids: [String?] = []
     private var waiting: [CheckedContinuation<CodeResult, any Error>] = []
+    private var stopped: [String] = []
+    private var losesATry = false
 
     var codes: [String] { locked { sent } }
     /// Whom each code was sent for.
@@ -19,21 +21,39 @@ final class Answers: @unchecked Sendable {
         return body()
     }
 
-    func send(_ code: String, for customerID: String?) async throws -> CodeResult {
-        try await withCheckedThrowingContinuation { waiter in
-            locked {
-                sent.append(code)
-                ids.append(customerID)
-                waiting.append(waiter)
+    /// The codes whose send was cancelled. They still wait for their answer.
+    var cancelled: [String] { locked { stopped } }
+
+    /// Every send from now on loses a try before its answer.
+    func loseATry() { locked { losesATry = true } }
+
+    func send(
+        _ code: String, for customerID: String?, lost: @Sendable () -> Void
+    ) async throws -> CodeResult {
+        if locked({ losesATry }) { lost() }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { waiter in
+                locked {
+                    sent.append(code)
+                    ids.append(customerID)
+                    waiting.append(waiter)
+                }
             }
+        } onCancel: {
+            locked { stopped.append(code) }
         }
     }
 
-    func answer(_ result: Result<CodeResult, any Error>) {
-        locked { waiting.removeFirst() }.resume(with: result)
+    func answer(_ result: Result<CodeResult, any Error>, file: StaticString = #filePath, line: UInt = #line) {
+        guard let waiter = locked({ waiting.isEmpty ? nil : waiting.removeFirst() }) else {
+            return XCTFail("No code waits for an answer.", file: file, line: line)
+        }
+        waiter.resume(with: result)
     }
 
-    func fail(_ error: CommishError = .unavailable) { answer(.failure(error)) }
+    func fail(_ error: CommishError = .unavailable, file: StaticString = #filePath, line: UInt = #line) {
+        answer(.failure(error), file: file, line: line)
+    }
 }
 
 /// A connection that changes only when a test says so.
@@ -114,6 +134,7 @@ struct FakeApp {
     let connection: FakeConnection
     let codes: CustomerCodes
     let said = Said()
+    private let wake = Notification.Name("back in the app \(UUID())")
 
     @MainActor final class Said { var phases: [CodeEntry.Phase] = [] }
 
@@ -123,11 +144,14 @@ struct FakeApp {
         codes = CustomerCodes(
             state: state,
             tools: .init(
-                send: { [answers] in try await answers.send($0, for: $1) }, watcher: connection,
+                send: { [answers] in try await answers.send($0, for: $1, lost: $2) }, watcher: connection, wake: wake,
                 pause: { [waits] in try await waits.wait($0) }, patience: { [patience] in try await patience.wait(10) },
                 log: { [notes] in notes.add($0) }),
             say: { [said] in said.phases.append($0) })
     }
+
+    /// The customer comes back to the app.
+    func comeBack() { NotificationCenter.default.post(name: wake, object: nil) }
 
     /// A field on the screen.
     func field(_ text: String = "") -> CodeEntry {

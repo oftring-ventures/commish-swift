@@ -231,6 +231,7 @@ struct SignedSender: Sendable {
                 case .refused:
                     throw KeyFailure.refused
                 case .lost:
+                    api.codeLost()
                     return nil
                 }
             }

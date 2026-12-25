@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 
 @testable import CommishKit
@@ -355,6 +356,8 @@ final class CodeEntryTests: XCTestCase {
             await until("a pause") { !waits.all.isEmpty }
             XCTAssertEqual(entry.text, text)
         }
+        // The connection has to be back again when the pause ends.
+        await settle()
         waits.end()
         await arrived(2)
         XCTAssertEqual(entry.text, "")
@@ -364,6 +367,66 @@ final class CodeEntryTests: XCTestCase {
         XCTAssertEqual(entry.phase, .typing)
         // The field doesn't show that code, so nothing is read out about it either.
         XCTAssertEqual(app.said.phases, [.sending, .notSent])
+    }
+
+    func testAReturnIsGoodForThreeTries() async {
+        let (entry, connection) = await failedOffline()
+        connection.set(true)
+        for round in 1...3 {
+            await until("pause \(round)") { waits.all.count == round }
+            waits.end()
+            await arrived(round + 1)
+            answers.fail()
+            await becomes(.notSent, entry)
+        }
+        await settle()
+        XCTAssertEqual(waits.all, [1, 5, 30])
+        XCTAssertEqual(answers.codes.count, 4)
+
+        connection.set(false)
+        connection.set(true)
+        await until("another pause") { waits.all.count == 4 }
+        XCTAssertEqual(waits.all.last, 120)
+    }
+
+    func testComingBackToTheAppCountsAsAReturn() async {
+        let entry = entry()
+        apply(entry)
+        await arrived(1)
+        await settle()
+        answers.fail()
+        await becomes(.notSent, entry)
+        app.comeBack()
+        await until("a pause") { waits.all == [1] }
+        waits.end()
+        await arrived(2)
+        answers.answer(.success(.saved))
+        await becomes(.saved, entry)
+        app.comeBack()
+        await settle()
+        XCTAssertEqual(answers.codes.count, 2)
+    }
+
+    /// iOS may report the send it cut off only after the app is active.
+    func testComingBackBeforeTheFailureIsReportedCountsToo() async {
+        let entry = entry()
+        apply(entry)
+        await arrived(1)
+        await settle()
+        app.comeBack()
+        await settle()
+        XCTAssertEqual(answers.codes.count, 1)
+        XCTAssertTrue(waits.all.isEmpty)
+        answers.fail()
+        await until("a pause") { waits.all == [1] }
+    }
+
+    func testComingBackWithoutAConnectionSendsNothing() async {
+        _ = await failedOffline()
+        app.comeBack()
+        await settle()
+        XCTAssertTrue(waits.all.isEmpty)
+        XCTAssertEqual(answers.codes.count, 1)
     }
 
     // MARK: Leaving the screen
@@ -467,7 +530,191 @@ final class CodeEntryTests: XCTestCase {
         XCTAssertEqual(self.entry("").text, "")
     }
 
+    private func save(_ entry: CodeEntry, _ text: String = "MAYA") async {
+        entry.type(text)
+        let count = answers.codes.count
+        apply(entry)
+        await arrived(count + 1)
+        answers.answer(.success(.saved))
+        await becomes(.saved, entry)
+    }
+
+    func testARefusedCodeCanBeTriedAgainAfterASavedOne() async {
+        let refusals: [(Result<CodeResult, any Error>, CodeEntry.Phase)] = [
+            (.success(.unknownCode), .unknown), (.failure(CommishError.rateLimited(retryAfter: 600)), .tooManyTries),
+            (.failure(CommishError.deviceLimit), .deviceLimit), (.failure(CommishError.invalidAppKey), .notSent),
+        ]
+        for (refusal, phase) in refusals {
+            app = FakeApp()
+            let entry = entry()
+            await save(entry)
+            entry.type("LEO")
+            apply(entry)
+            await arrived(2)
+            answers.answer(refusal)
+            await becomes(phase, entry)
+            // Nothing of it was lost, so the saved one still counts.
+            XCTAssertEqual(self.entry("").text, "MAYA", "\(phase)")
+
+            apply(entry)
+            XCTAssertEqual(entry.text, "LEO", "\(phase)")
+            XCTAssertEqual(entry.phase, .sending, "\(phase)")
+            await arrived(3)
+            XCTAssertEqual(answers.codes, ["MAYA", "LEO", "LEO"])
+            answers.answer(.success(.saved))
+            await becomes(.saved, entry)
+        }
+    }
+
+    func testNothingIsCalledSavedAfterALostTryOfARefusedCode() async {
+        enum Loss: CaseIterable { case answer, wait, insideTheSend }
+        for loss in Loss.allCases {
+            app = FakeApp()
+            let entry = entry()
+            await save(entry)
+            if loss == .insideTheSend { answers.loseATry() }
+            entry.type("LEO")
+            apply(entry)
+            await arrived(2)
+            switch loss {
+            case .answer:
+                answers.fail()
+                await becomes(.notSent, entry)
+                apply(entry)
+                await arrived(3)
+            case .wait:
+                await until("a wait") { app.patience.all.count == 2 }
+                app.patience.end()
+                await becomes(.notSent, entry)
+            case .insideTheSend:
+                break
+            }
+            answers.fail(.rateLimited(retryAfter: 600))
+            await becomes(.tooManyTries, entry)
+            XCTAssertEqual(entry.text, "LEO")
+            XCTAssertEqual(self.entry("").text, "", "\(loss)")
+        }
+    }
+
+    /// No field sends a saved code again, so this asks the shared codes themselves.
+    func testASavedCodeCommishNoLongerKnowsIsNotCalledSaved() async {
+        await save(entry())
+        app.codes.apply("MAYA", for: "customer_1", onSaved: nil)
+        await arrived(2)
+        answers.answer(.success(.unknownCode))
+        await until("answered") { app.codes.code(for: "customer_1")?.phase != .sending }
+        XCTAssertNil(app.codes.code(for: "customer_1"))
+    }
+
+    func testAReplacedCodeIsNoLongerSent() async {
+        let entry = entry()
+        apply(entry)
+        await arrived(1)
+        await until("a wait") { app.patience.all.count == 1 }
+        app.patience.end()
+        await becomes(.notSent, entry)
+        XCTAssertTrue(answers.cancelled.isEmpty)
+        entry.type("LEO")
+        apply(entry)
+        await arrived(2)
+        XCTAssertEqual(answers.cancelled, ["MAYA"])
+        answers.fail()
+        answers.answer(.success(.saved))
+        await becomes(.saved, entry)
+    }
+
+    func testAnEmptiedFieldShowsTheSharedCodeWhenItOpensAgain() async {
+        let entry = entry()
+        await save(entry)
+        entry.type("")
+        XCTAssertEqual(entry.phase, .typing)
+        entry.left()
+        entry.appeared()
+        XCTAssertEqual(entry.text, "MAYA")
+        XCTAssertEqual(entry.phase, .saved)
+    }
+
+    func testAnotherFieldsPressKeepsTheClosureOfTheFirst() async {
+        let (first, _) = await failedOffline()
+        entry("").apply()
+        await arrived(2)
+        answers.answer(.success(.saved))
+        await becomes(.saved, first)
+        XCTAssertEqual(savedCount, 1)
+    }
+
     // MARK: Another customer
+
+    func testACodeOfTheCustomerBeforeLeavesTheFieldAlone() async {
+        app = FakeApp(isOnline: false)
+        app.state.setCustomerID("customer_2")
+        let entry = entry()
+        await save(entry)
+        app.state.setCustomerID("customer_1")
+        await becomes(.typing, entry)
+        entry.type("ANNA")
+        apply(entry)
+        await arrived(2)
+        await settle()
+        answers.fail()
+        await becomes(.notSent, entry)
+
+        // Customer 2 is back, and their next code is refused.
+        app.state.setCustomerID("customer_2")
+        await becomes(.saved, entry)
+        entry.type("LEO")
+        apply(entry)
+        await arrived(3)
+        answers.answer(.success(.unknownCode))
+        await becomes(.unknown, entry)
+
+        // Then customer 1's code sends itself, and is refused too.
+        app.connection.set(true)
+        await until("a pause") { waits.all.count == 1 }
+        waits.end()
+        await arrived(4)
+        XCTAssertEqual(answers.customers.last, "customer_1")
+        XCTAssertEqual(entry.text, "LEO")
+        XCTAssertEqual(entry.phase, .unknown)
+        answers.fail(.deviceLimit)
+        await settle()
+        XCTAssertEqual(entry.text, "LEO")
+        XCTAssertEqual(entry.phase, .unknown)
+    }
+
+    func testARefusalForTheCustomerBeforeIsNeverShown() async {
+        let (state, answers) = (app.state, answers)
+        // The reason is logged right before the fields hear of it. The other customer is named
+        // at that moment, so the field doesn't know them yet.
+        let entry = CodeEntry(
+            codes: CustomerCodes(
+                state: state,
+                tools: .init(
+                    send: { try await answers.send($0, for: $1, lost: $2) }, watcher: app.connection,
+                    log: { _ in state.setCustomerID("customer_2") }),
+                say: { _ in }))
+        entry.type("MAYA")
+        entry.apply()
+        await arrived(1)
+        var shown: [CodeEntry.Phase] = []
+        let watching = entry.$phase.sink { shown.append($0) }
+        answers.fail(.deviceLimit)
+        await becomes(.typing, entry)
+        await settle()
+        XCTAssertEqual(shown, [.sending, .typing])
+        watching.cancel()
+    }
+
+    func testARefusalLeavesWhatWasTypedElsewhereAlone() async {
+        let other = entry("LEO")
+        let entry = entry()
+        apply(entry)
+        await arrived(1)
+        answers.answer(.success(.unknownCode))
+        await becomes(.unknown, entry)
+        XCTAssertEqual(other.text, "LEO")
+        XCTAssertEqual(other.phase, .typing)
+    }
 
     func testASavedCodeIsNotCalledSavedForTheNextCustomer() async {
         let entry = entry()

@@ -247,6 +247,10 @@ final class CommishCodeFieldTests: XCTestCase {
         XCTAssertLessThan(try border(.black, .light), 60)
     }
 
+    func testAnAppThatIsActiveAgainIsWhatWakesACode() {
+        XCTAssertEqual(AppliedCode.Tools().wake, UIApplication.didBecomeActiveNotification)
+    }
+
     func testTheGreenIsDarkerUnderIncreaseContrast() {
         func hex(_ contrast: UIAccessibilityContrast) -> Int {
             var (red, green, blue) = (CGFloat(), CGFloat(), CGFloat())

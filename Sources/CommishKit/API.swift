@@ -9,6 +9,8 @@ struct API: Sendable {
     let pause: @Sendable (TimeInterval) async throws -> Void
     /// When the send this is for must have ended.
     let deadline: Deadline
+    /// Called when Commish may have got a code although no answer came.
+    var codeLost: @Sendable () -> Void = {}
 
     /// How long to wait before the second and the third try.
     static let pauses: [TimeInterval] = [0.5, 2]

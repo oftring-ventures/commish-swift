@@ -177,9 +177,11 @@ final class State: @unchecked Sendable {
         return customerID
     }
 
-    func send(_ code: String, for customerID: String?) async throws -> CodeResult {
+    func send(
+        _ code: String, for customerID: String?, lost: @escaping @Sendable () -> Void = {}
+    ) async throws -> CodeResult {
         let (sender, customerID) = try ready(for: customerID)
-        return try await sender.send(code: code, customerID: customerID)
+        return try await sender.send(code: code, customerID: customerID, lost: lost)
     }
 
     func ready(for customerID: String?) throws -> (CodeSender, String) {

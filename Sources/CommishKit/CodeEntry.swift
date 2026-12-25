@@ -40,7 +40,7 @@ final class CodeEntry: ObservableObject {
     private let codes: CustomerCodes
     private var source = Source.shared
     /// The customer the field was last shown for.
-    private var customerID: String?
+    private(set) var customerID: String?
     private var isShown = false
 
     init(codes: CustomerCodes? = nil) {
@@ -80,10 +80,13 @@ final class CodeEntry: ObservableObject {
     /// Sends the code for the customer of this moment, unless it is on its way or saved.
     /// `onSaved` is called once Commish has it.
     func apply(onSaved: (@MainActor () -> Void)? = nil) {
-        let seen = text
-        update()
-        // Another customer's own code may just have come up. Nobody pressed for that one.
-        guard canApply, text == seen else { return }
+        if codes.customerID != customerID {
+            let seen = text
+            update()
+            // The other customer's own code may have come up. Nobody pressed for that one.
+            guard text == seen else { return }
+        }
+        guard canApply else { return }
         source = .shared
         codes.apply(text, for: customerID, onSaved: onSaved)
     }
@@ -114,9 +117,7 @@ final class CodeEntry: ObservableObject {
 
     /// The shared code was refused. The fields that showed it say why.
     func refused(_ code: AppliedCode) {
-        guard source == .shared, code.customerID == customerID, customerID == codes.customerID else {
-            return update()
-        }
+        guard source == .shared, customerID == codes.customerID else { return update() }
         show(code.text, code.phase, .left)
     }
 

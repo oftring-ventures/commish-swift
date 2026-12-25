@@ -28,7 +28,11 @@ struct CodeSender: Sendable {
     var sendLimit: TimeInterval = 60
     var now: @Sendable () -> Date = { Date() }
 
-    func send(code: String, customerID: String) async throws -> CodeResult {
+    /// `lost` is called for each try that Commish may have got although no answer came. A
+    /// refusal of a later try says nothing about that one.
+    func send(
+        code: String, customerID: String, lost: @escaping @Sendable () -> Void = {}
+    ) async throws -> CodeResult {
         // A key of another shape is never sent anywhere.
         guard Self.isAppKey(appKey) else { throw CommishError.invalidAppKey }
         guard !customerID.allSatisfy(\.isWhitespace) else { throw CommishError.customerIDMissing }
@@ -43,19 +47,21 @@ struct CodeSender: Sendable {
         // In an app extension Apple's service can say that it is supported, and then fails.
         guard service.isSupported, bundleURL.pathExtension != "appex" else {
             unsigned()
-            return try await sendUnsigned(code: typed, customerID: customerID, api: api())
+            return try await sendUnsigned(code: typed, customerID: customerID, api: api(lost))
         }
         return try await turns.take {
             // The send's time starts here, and not while it waited for its turn.
             let signed = SignedSender(
-                api: api(), service: service, keys: keys, started: started, appleLimit: appleLimit, now: now)
+                api: api(lost), service: service, keys: keys, started: started, appleLimit: appleLimit, now: now)
             return try await signed.send(code: typed, customerID: customerID)
         }
     }
 
     /// The API for one send, whose time starts now.
-    private func api() -> API {
-        API(appKey: appKey, url: apiURL, transport: transport, pause: pause, deadline: Deadline(in: sendLimit))
+    private func api(_ lost: @escaping @Sendable () -> Void) -> API {
+        API(
+            appKey: appKey, url: apiURL, transport: transport, pause: pause, deadline: Deadline(in: sendLimit),
+            codeLost: lost)
     }
 
     private struct Body: Encodable {
@@ -68,7 +74,10 @@ struct CodeSender: Sendable {
     private func sendUnsigned(code: String, customerID: String, api: API) async throws -> CodeResult {
         let body = try JSONEncoder().encode(Body(code: code, customerId: customerID))
         let result: CodeResult? = try await api.trying { _ in
-            guard case let .ok(data) = try await api.post("app/codes", body: body) else { return nil }
+            guard case let .ok(data) = try await api.post("app/codes", body: body) else {
+                api.codeLost()
+                return nil
+            }
             return try API.codeResult(data)
         }
         guard let result else { throw CommishError.unavailable }

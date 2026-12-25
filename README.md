@@ -57,9 +57,12 @@ and shows no Commish name. Before iOS 26, a `.font` you set around it also sizes
 the field. The words in it are in English.
 
 Every field in your app shows the same code. If the connection was the problem, the code is sent
-again by itself when that returns, also after the customer left the screen. Nothing is written to
-the device: quitting the app loses a code that is still to be sent, and the field starts empty
-after a relaunch.
+again by itself when that returns or the customer comes back to the app, also after they left the
+screen. The code isn't written to the device: quitting the app loses one that is still to be sent,
+and the field starts empty after a relaunch.
+
+Use the field or `sendCode` for a customer, not both, because fields don't learn of codes sent with
+`sendCode`.
 
 To do something once a code is saved, pass a closure: `CommishCodeField { … }`. Never hold up a
 purchase for a code.

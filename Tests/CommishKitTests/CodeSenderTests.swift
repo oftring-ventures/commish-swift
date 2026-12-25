@@ -26,6 +26,30 @@ final class CodeSenderTests: XCTestCase {
         XCTAssertEqual(result, .unknownCode)
     }
 
+    /// A refusal after a lost try says nothing about that try.
+    func testSaysWhenATryWasLostBeforeARefusal() async {
+        let refused = Recorder.Reply.answer(429, "{}")
+        for signs in [false, true] {
+            for (isLost, isBusy) in [(false, false), (true, false), (true, true)] {
+                let lost = Notes()
+                var replies: [Recorder.Reply] = signs ? [challenge(1), registered, challenge(2)] : []
+                if isLost {
+                    replies.append(isBusy ? .answer(503, "{}") : .failure(.networkConnectionLost))
+                    if signs { replies.append(challenge(3)) }
+                }
+                var sender = CodeSender(
+                    appKey: appKey, apiURL: Commish.productionAPI, transport: Recorder(list: replies + [refused]),
+                    service: signs ? FakeApple() : UnsupportedDevice(), keys: MemoryKeyStore())
+                sender.pause = { _ in }
+                let error = await thrown {
+                    try await sender.send(code: "MAYA", customerID: "customer_1", lost: { lost.add("lost") })
+                }
+                XCTAssertEqual(error as? CommishError, .rateLimited(retryAfter: nil))
+                XCTAssertEqual(lost.all.count, isLost ? 1 : 0, "signs \(signs)")
+            }
+        }
+    }
+
     func testACodeNobodyCanHaveIsUnknownWithoutARequest() async throws {
         for code in ["", "   \n", String(repeating: "T", count: 65), "TEST\u{0}"] {
             let recorder = Recorder(saved)

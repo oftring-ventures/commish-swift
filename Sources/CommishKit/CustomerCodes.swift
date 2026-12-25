@@ -3,7 +3,7 @@ import Foundation
 
 /// What every ``CommishCodeField`` in the app shares, for each customer: the code Commish
 /// saved last, and the one that is still to be sent. It lasts as long as the process, and
-/// nothing is written to the device.
+/// the code isn't written to the device.
 @MainActor
 final class CustomerCodes {
     static let shared = CustomerCodes()
@@ -64,12 +64,15 @@ final class CustomerCodes {
             applied[code.customerID] = nil
             if code.phase == .saved {
                 saved[code.customerID] = code.text
-            } else if code.phase == .unknown, saved[code.customerID] == code.text {
+            } else if code.phase == .unknown {
+                if saved[code.customerID] == code.text { saved[code.customerID] = nil }
+            } else if code.mayHaveArrived {
+                // Commish may go by this one now, whatever it said to the last try.
                 saved[code.customerID] = nil
             }
         }
         let isRefused = code.isOver && code.phase != .saved
-        for field in fields.allObjects {
+        for field in fields.allObjects where field.customerID == code.customerID {
             if isRefused { field.refused(code) } else { field.update() }
         }
         // An app would take either for the customer it has now.

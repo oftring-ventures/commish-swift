@@ -22,6 +22,7 @@ final class Recorder: Transport, @unchecked Sendable {
     var hold: (@Sendable (Int) async -> Void)?
 
     init(_ replies: Reply...) { self.replies = replies }
+    init(list: [Reply]) { replies = list }
 
     var requests: [URLRequest] {
         lock.lock()

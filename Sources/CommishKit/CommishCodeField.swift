@@ -17,9 +17,12 @@ import UIKit
 /// the message under the field. From iOS 26 on the message is a little smaller than that font.
 ///
 /// Every field in your app shows the same code. One that is still to be sent is sent when the
-/// connection returns, also after the customer left the screen. Nothing is written to the
-/// device: quitting the app loses a code that is still to be sent, and after a relaunch the
-/// field starts empty.
+/// connection returns or the customer comes back to the app, also after they left the screen.
+/// The code isn't written to the device: quitting the app loses one that is still to be sent,
+/// and after a relaunch the field starts empty.
+///
+/// Use the field or ``Commish/sendCode(_:)`` for a customer, not both, because fields don't
+/// learn of codes sent with `sendCode`.
 ///
 /// A code belongs to the customer who was named when they pressed Apply. When you name another
 /// one, the field stops saying that the code is saved. It keeps the text, and sends it for the
@@ -37,7 +40,9 @@ public struct CommishCodeField: View {
 
     /// - Parameter onSaved: Called each time Commish has saved a code that was entered in this
     ///   field. That can be after the field left the screen, when the customer moved on before
-    ///   the answer came. It isn't called once you have named another customer.
+    ///   the answer came. When they try the code again in a field without a closure, the one of
+    ///   the field before it is still called. It isn't called once you have named another
+    ///   customer.
     public init(onSaved: (@MainActor () -> Void)? = nil) {
         self.init(entry: CodeEntry(), onSaved: onSaved)
     }

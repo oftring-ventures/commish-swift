@@ -45,11 +45,12 @@ offer and the RevenueCat webhook are set up in Commish.
    ```
 
    It is a SwiftUI view that sends the code, shows every state and tries again when the
-   connection returns, also after the customer left the screen. All fields in the app show the
-   same code. Nothing is written to the device: quitting the app loses a code that is still to
-   be sent, and the field starts empty after a relaunch. It takes the accent colour, typeface,
-   text size and light or dark look around it, so don't style it. Write a line above it in the
-   app's own words, such as "Have a partner code?".
+   connection returns or the customer comes back to the app. All fields in the app show the
+   same code. The code isn't written to the device: quitting the app loses one that is still to
+   be sent, and the field starts empty after a relaunch. Use the field or `sendCode` for a
+   customer, not both, because fields don't learn of codes sent with `sendCode`. It takes the
+   accent colour, typeface, text size and light or dark look around it, so don't style it. Write
+   a line above it in the app's own words, such as "Have a partner code?".
 
    Draw a field of your own only when the person asks for one. Send the code with
    `Commish.sendCode(_:)`, take no second code while one is on its way, and say:
