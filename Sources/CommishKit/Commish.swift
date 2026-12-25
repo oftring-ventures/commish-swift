@@ -77,13 +77,13 @@ public enum CommishError: Error, Sendable, Equatable {
     /// Commish refused the request: the customer ID is longer than 255 characters or
     /// holds text that can't be stored.
     case invalidRequest
-    /// Too many codes were sent. `retryAfter` is how many seconds to wait, when Commish said so.
+    /// Too many codes were sent, or this device entered partners' codes for five customers
+    /// in 30 days. `retryAfter` is how many seconds to wait, when waiting helps.
     case rateLimited(retryAfter: TimeInterval?)
     /// Commish or Apple's service could not be reached, or Commish could not save the code.
     /// Sending it again is safe.
     case unavailable
-    /// Commish could not accept this device's proof, also after a second key. The app's
-    /// identity on record at Commish may not match this build.
+    /// Commish could not accept this device's proof, also after a second key.
     case attestationRefused
 }
 
@@ -103,8 +103,7 @@ extension CommishError: LocalizedError {
         case .unavailable:
             return "Commish or Apple's service could not be reached. Try again."
         case .attestationRefused:
-            return "Commish could not accept this device's proof, also after a second key. "
-                + "The app's identity on record at Commish may not match this build."
+            return "Commish could not accept this device's proof, also after a second key."
         }
     }
 }

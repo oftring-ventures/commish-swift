@@ -2,5 +2,7 @@
 .swiftpm/
 DerivedData/
 *.xcodeproj
+!Example/Fernway.xcodeproj
+xcshareddata/swiftpm/configuration/
 xcuserdata/
 .DS_Store
