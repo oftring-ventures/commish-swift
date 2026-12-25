@@ -45,9 +45,11 @@ offer and the RevenueCat webhook are set up in Commish.
    ```
 
    It is a SwiftUI view that sends the code, shows every state and tries again when the
-   connection returns. It takes the accent colour, typeface, text size and light or dark look
-   around it, so don't style it. Write a line above it in the app's own words, such as "Have a
-   partner code?".
+   connection returns, also after the customer left the screen. All fields in the app show the
+   same code. Nothing is written to the device: quitting the app loses a code that is still to
+   be sent, and the field starts empty after a relaunch. It takes the accent colour, typeface,
+   text size and light or dark look around it, so don't style it. Write a line above it in the
+   app's own words, such as "Have a partner code?".
 
    Draw a field of your own only when the person asks for one. Send the code with
    `Commish.sendCode(_:)`, take no second code while one is on its way, and say:
@@ -56,15 +58,15 @@ offer and the RevenueCat webhook are set up in Commish.
    | --- | --- |
    | `.saved` | "Code saved" |
    | `.unknownCode` | "We don’t know that code. Check it and try again." |
-   | `rateLimited` | "Too many tries. Wait a minute, then try again." |
+   | `rateLimited` | "Too many tries. Try again later." |
    | `deviceLimit` | "This device can’t save more codes right now." |
    | `deviceNotSupported`, `attestationRefused` | "Codes can’t be saved on this device." |
    | Any other error | "Couldn’t save the code. Try again." |
 
-5. **Start the field afresh when the customer changes**, for example with `.id(customerID)`. A
-   code belongs to the customer it was entered for. RevenueCat joins the IDs when a new account
-   signs in and the ID before it was RevenueCat's anonymous one, and the code still counts. In
-   every other case they enter it again.
+A code belongs to the customer who was named when they pressed Apply. When another is named, the
+field stops saying that it is saved and sends nothing for the new one by itself, so the field needs
+no `.id`. RevenueCat joins the IDs when a new account signs in and the ID before it was RevenueCat's
+anonymous one, and the code still counts. In every other case the customer applies it again.
 
 ## Rules
 

@@ -2,132 +2,17 @@ import XCTest
 
 @testable import CommishKit
 
-/// Stands in for Commish: each code waits until the test answers it.
-private final class Answers: @unchecked Sendable {
-    private let lock = NSLock()
-    private var sent: [String] = []
-    private var waiting: [CheckedContinuation<CodeResult, any Error>] = []
-
-    var codes: [String] { locked { sent } }
-
-    private func locked<T>(_ body: () -> T) -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        return body()
-    }
-
-    func send(_ code: String) async throws -> CodeResult {
-        try await withCheckedThrowingContinuation { waiter in
-            locked {
-                sent.append(code)
-                waiting.append(waiter)
-            }
-        }
-    }
-
-    func answer(_ result: Result<CodeResult, any Error>) {
-        locked { waiting.removeFirst() }.resume(with: result)
-    }
-
-    func fail(_ error: CommishError = .unavailable) { answer(.failure(error)) }
-}
-
-/// A connection that changes only when a test says so.
-private final class FakeConnection: ConnectionWatcher, @unchecked Sendable {
-    private let lock = NSLock()
-    private var isOn: Bool
-    private var listeners: [Int: AsyncStream<Bool>.Continuation] = [:]
-    private var count = 0
-
-    init(isOn: Bool) { self.isOn = isOn }
-
-    private func locked<T>(_ body: () -> T) -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        return body()
-    }
-
-    var isWatched: Bool { locked { !listeners.isEmpty } }
-
-    func changes() -> AsyncStream<Bool> {
-        AsyncStream { listener in
-            let id = locked {
-                count += 1
-                listeners[count] = listener
-                listener.yield(isOn)
-                return count
-            }
-            listener.onTermination = { [weak self] _ in self?.drop(id) }
-        }
-    }
-
-    private func drop(_ id: Int) { _ = locked { listeners.removeValue(forKey: id) } }
-
-    func set(_ isOn: Bool) {
-        let all = locked {
-            self.isOn = isOn
-            return Array(listeners.values)
-        }
-        for listener in all { listener.yield(isOn) }
-    }
-}
-
-/// Pauses that end when the test says so.
-private final class Waits: @unchecked Sendable {
-    private let lock = NSLock()
-    private var asked: [TimeInterval] = []
-    private var ended = 0
-
-    private func locked<T>(_ body: () -> T) -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        return body()
-    }
-
-    var all: [TimeInterval] { locked { asked } }
-
-    func wait(_ seconds: TimeInterval) async throws {
-        let number = locked {
-            asked.append(seconds)
-            return asked.count
-        }
-        while locked({ ended }) < number { try await Task.sleep(nanoseconds: 1_000_000) }
-    }
-
-    /// Ends every pause asked for so far.
-    func end() { locked { ended = asked.count } }
-}
-
 @MainActor
 final class CodeEntryTests: XCTestCase {
-    private let answers = Answers()
-    private let waits = Waits()
-    private let notes = Notes()
+    private lazy var app = FakeApp()
+    private var answers: Answers { app.answers }
+    private var waits: Waits { app.waits }
+    private var notes: Notes { app.notes }
     private var savedCount = 0
 
-    private func entry(_ text: String = "MAYA", _ connection: FakeConnection = FakeConnection(isOn: true)) -> CodeEntry {
-        let entry = CodeEntry(
-            send: { [answers] in try await answers.send($0) }, watcher: connection,
-            pause: { [waits] in try await waits.wait($0) }, log: { [notes] in notes.add($0) })
-        entry.type(text)
-        return entry
-    }
+    private func entry(_ text: String = "MAYA") -> CodeEntry { app.field(text) }
 
     private func apply(_ entry: CodeEntry) { entry.apply { self.savedCount += 1 } }
-
-    /// Waits until something is so.
-    private func until(
-        _ what: String, file: StaticString = #filePath, line: UInt = #line, _ isSo: () -> Bool
-    ) async {
-        for _ in 0..<2_000 {
-            if isSo() { return }
-            try? await Task.sleep(nanoseconds: 1_000_000)
-        }
-        XCTFail("Never: \(what)", file: file, line: line)
-    }
-
-    /// Lets everything that is about to happen happen.
-    private func settle() async { try? await Task.sleep(nanoseconds: 30_000_000) }
 
     private func arrived(_ count: Int, file: StaticString = #filePath, line: UInt = #line) async {
         await until("\(count) codes sent", file: file, line: line) { answers.codes.count == count }
@@ -141,14 +26,14 @@ final class CodeEntryTests: XCTestCase {
 
     /// An entry whose code failed without a connection, and that connection.
     private func failedOffline() async -> (CodeEntry, FakeConnection) {
-        let connection = FakeConnection(isOn: false)
-        let entry = entry("MAYA", connection)
+        app = FakeApp(isOnline: false)
+        let entry = entry()
         apply(entry)
         await arrived(1)
         await settle()
         answers.fail()
         await becomes(.notSent, entry)
-        return (entry, connection)
+        return (entry, app.connection)
     }
 
     // MARK: Typing and sending
@@ -235,8 +120,8 @@ final class CodeEntryTests: XCTestCase {
     }
 
     func testAnUnknownCodeStaysAndCanBeSentAgain() async {
-        let connection = FakeConnection(isOn: true)
-        let entry = entry("MAYAA", connection)
+        let connection = app.connection
+        let entry = entry("MAYAA")
         apply(entry)
         await arrived(1)
         answers.answer(.success(.unknownCode))
@@ -263,24 +148,25 @@ final class CodeEntryTests: XCTestCase {
             (.attestationRefused, .deviceNotSupported), (.notConfigured, .notSent), (.customerIDMissing, .notSent),
             (.invalidAppKey, .notSent), (.invalidRequest, .notSent),
         ]
-        for (count, (error, phase)) in refusals.enumerated() {
-            let connection = FakeConnection(isOn: false)
-            let entry = entry("MAYA", connection)
+        for (error, phase) in refusals {
+            app = FakeApp(isOnline: false)
+            let connection = app.connection
+            let entry = entry()
             apply(entry)
-            await arrived(count + 1)
+            await arrived(1)
             await settle()
             answers.fail(error)
             await becomes(phase, entry)
             XCTAssertEqual(entry.text, "MAYA")
             XCTAssertTrue(entry.canApply)
             XCTAssertFalse(connection.isWatched, "\(error)")
-            XCTAssertEqual(notes.all.count, count + 1)
+            XCTAssertEqual(notes.all.count, 1)
             XCTAssertTrue(notes.all.last?.contains(error.localizedDescription) == true)
             connection.set(true)
             await settle()
-            XCTAssertEqual(answers.codes.count, count + 1, "\(error)")
+            XCTAssertEqual(answers.codes.count, 1, "\(error)")
+            XCTAssertTrue(waits.all.isEmpty)
         }
-        XCTAssertTrue(waits.all.isEmpty)
         XCTAssertEqual(savedCount, 0)
     }
 
@@ -296,8 +182,8 @@ final class CodeEntryTests: XCTestCase {
             ),
             .notSent: ("Try again", "Couldn’t save the code. Try again.", "Couldn’t save the code. Try again."),
             .tooManyTries: (
-                "Try again", "Too many tries. Wait a minute, then try again.",
-                "Too many tries. Wait a minute, then try again."
+                "Try again", "Too many tries. Try again later.",
+                "Too many tries. Try again later."
             ),
             .deviceLimit: (
                 "Apply", "This device can’t save more codes right now.", "This device can’t save more codes right now."
@@ -351,8 +237,9 @@ final class CodeEntryTests: XCTestCase {
     }
 
     func testAConnectionThatReturnsBeforeTheAnswerIsNotMissed() async {
-        let connection = FakeConnection(isOn: false)
-        let entry = entry("MAYA", connection)
+        app = FakeApp(isOnline: false)
+        let connection = app.connection
+        let entry = entry()
         apply(entry)
         await arrived(1)
         await settle()
@@ -369,8 +256,8 @@ final class CodeEntryTests: XCTestCase {
     }
 
     func testACommishThatIsBusyIsNotAskedAgainByItself() async {
-        let connection = FakeConnection(isOn: true)
-        let entry = entry("MAYA", connection)
+        let connection = app.connection
+        let entry = entry()
         apply(entry)
         await arrived(1)
         answers.fail()
@@ -439,97 +326,351 @@ final class CodeEntryTests: XCTestCase {
         await becomes(.saved, entry)
     }
 
-    func testAnotherTextStopsTheTrying() async {
+    /// Only Apply takes a code back that the customer applied before.
+    func testAnotherCodeTakesTheWaitingOnesPlaceOnceItIsApplied() async {
         let (entry, connection) = await failedOffline()
+        entry.type("LEO")
+        XCTAssertEqual(entry.phase, .typing)
         connection.set(true)
         await until("a pause") { waits.all.count == 1 }
-        entry.type("MAY")
-        XCTAssertEqual(entry.phase, .typing)
+        apply(entry)
+        await arrived(2)
         waits.end()
         connection.set(false)
         connection.set(true)
         await settle()
-        XCTAssertEqual(answers.codes, ["MAYA"])
+        XCTAssertEqual(answers.codes, ["MAYA", "LEO"])
+        answers.answer(.success(.saved))
+        await becomes(.saved, entry)
+        XCTAssertEqual(entry.text, "LEO")
         XCTAssertFalse(connection.isWatched)
+    }
+
+    func testARetryLeavesTheTextTheCustomerIsTypingAlone() async {
+        let (entry, connection) = await failedOffline()
+        for text in ["MAY", ""] {
+            entry.type(text)
+            connection.set(false)
+            connection.set(true)
+            await until("a pause") { !waits.all.isEmpty }
+            XCTAssertEqual(entry.text, text)
+        }
+        waits.end()
+        await arrived(2)
+        XCTAssertEqual(entry.text, "")
+        answers.answer(.success(.saved))
+        await until("saved") { savedCount == 1 }
+        XCTAssertEqual(entry.text, "")
+        XCTAssertEqual(entry.phase, .typing)
+        // The field doesn't show that code, so nothing is read out about it either.
+        XCTAssertEqual(app.said.phases, [.sending, .notSent])
     }
 
     // MARK: Leaving the screen
 
     func testACodeOnItsWayArrivesAfterTheFieldIsGone() async {
-        let connection = FakeConnection(isOn: true)
-        var entry: CodeEntry? = entry("MAYA", connection)
+        var entry: CodeEntry? = entry()
         apply(entry!)
         entry?.left()
         let isKept = { [weak entry] in entry != nil }
         entry = nil
+        await until("the field is gone") { !isKept() }
         await arrived(1)
         answers.answer(.success(.saved))
         await until("saved") { savedCount == 1 }
-        await until("nothing is kept") { !isKept() }
-        XCTAssertFalse(connection.isWatched)
+        await until("nobody watches") { !app.connection.isWatched }
+        XCTAssertEqual(app.said.phases, [.sending])
     }
 
-    func testAFieldThatIsGoneDoesNotTryAgain() async {
-        let connection = FakeConnection(isOn: false)
-        let entry = entry("MAYA", connection)
-        apply(entry)
-        await arrived(1)
-        await settle()
-        entry.left()
-        answers.fail()
-        await becomes(.notSent, entry)
-        connection.set(true)
-        await settle()
-        XCTAssertEqual(answers.codes.count, 1)
-        XCTAssertFalse(connection.isWatched)
-
-        // Back on the screen, it finds the connection there again.
-        entry.appeared()
-        await until("a pause") { waits.all.count == 1 }
-        waits.end()
-        await arrived(2)
-    }
-
-    func testLeavingDuringThePauseStopsIt() async {
-        let (entry, connection) = await failedOffline()
-        connection.set(true)
-        await until("a pause") { waits.all.count == 1 }
-        entry.left()
-        waits.end()
-        await settle()
-        XCTAssertEqual(answers.codes.count, 1)
-
-        entry.appeared()
-        await until("another pause") { waits.all.count == 2 }
-        waits.end()
-        await arrived(2)
-    }
-
-    func testComingBackWhileACodeIsOnItsWayWatchesAgain() async {
-        let connection = FakeConnection(isOn: false)
-        let entry = entry("MAYA", connection)
-        apply(entry)
-        await arrived(1)
-        await settle()
-        entry.left()
-        entry.appeared()
-        answers.fail()
-        await becomes(.notSent, entry)
-        await settle()
-        connection.set(true)
-        await until("a pause") { waits.all.count == 1 }
-    }
-
-    func testAnEntryNobodyHoldsStopsWatching() async {
-        let connection = FakeConnection(isOn: false)
-        var entry: CodeEntry? = entry("MAYA", connection)
-        apply(entry!)
-        await arrived(1)
-        answers.fail()
-        await becomes(.notSent, entry!)
-        XCTAssertTrue(connection.isWatched)
+    func testAWaitingCodeIsSentAfterTheFieldIsGone() async {
+        var (entry, connection): (CodeEntry?, FakeConnection) = await failedOffline()
+        entry?.left()
         entry = nil
-        await until("nobody watches") { !connection.isWatched }
+        connection.set(true)
+        await until("a pause") { waits.all.count == 1 }
+        waits.end()
+        await arrived(2)
+        answers.answer(.success(.saved))
+        await until("saved") { savedCount == 1 }
+        XCTAssertEqual(answers.codes, ["MAYA", "MAYA"])
+        XCTAssertEqual(self.entry("").phase, .saved)
+    }
+
+    // MARK: Fields that share a code
+
+    func testAFieldOpensWithTheSavedOrTheWaitingCode() async {
+        let (first, _) = await failedOffline()
+        let second = entry("")
+        XCTAssertEqual(second.text, "MAYA")
+        XCTAssertEqual(second.phase, .notSent)
+
+        apply(second)
+        XCTAssertEqual(first.phase, .sending)
+        await arrived(2)
+        answers.answer(.success(.saved))
+        await becomes(.saved, first)
+        XCTAssertEqual(second.phase, .saved)
+        let third = entry("")
+        XCTAssertEqual(third.text, "MAYA")
+        XCTAssertEqual(third.phase, .saved)
+        // Two fields on the screen, and it is read out once.
+        XCTAssertEqual(app.said.phases, [.sending, .notSent, .sending, .saved])
+        XCTAssertEqual(savedCount, 1)
+    }
+
+    func testAFieldKeepsWhatWasTypedInItWhileAnotherSaves() async {
+        let other = entry("LEO")
+        let entry = entry()
+        apply(entry)
+        await arrived(1)
+        answers.answer(.success(.saved))
+        await becomes(.saved, entry)
+        XCTAssertEqual(other.text, "LEO")
+        XCTAssertEqual(other.phase, .typing)
+        XCTAssertTrue(other.canApply)
+    }
+
+    func testARefusedCodeIsNotSharedAndTheSavedOneStays() async {
+        let entry = entry()
+        apply(entry)
+        await arrived(1)
+        answers.answer(.success(.saved))
+        await becomes(.saved, entry)
+        entry.type("MAYAA")
+        apply(entry)
+        await arrived(2)
+        answers.answer(.success(.unknownCode))
+        await becomes(.unknown, entry)
+        XCTAssertEqual(entry.text, "MAYAA")
+        let later = self.entry("")
+        XCTAssertEqual(later.text, "MAYA")
+        XCTAssertEqual(later.phase, .saved)
+    }
+
+    /// A code nobody heard back about may have taken the saved one's place at Commish.
+    func testNothingIsCalledSavedAfterACodeThatMayHaveArrived() async {
+        let entry = entry()
+        apply(entry)
+        await arrived(1)
+        answers.answer(.success(.saved))
+        await becomes(.saved, entry)
+        entry.type("LEO")
+        apply(entry)
+        await arrived(2)
+        answers.fail()
+        await becomes(.notSent, entry)
+        entry.type("NOBODY")
+        apply(entry)
+        await arrived(3)
+        answers.answer(.success(.unknownCode))
+        await becomes(.unknown, entry)
+        XCTAssertEqual(self.entry("").text, "")
+    }
+
+    // MARK: Another customer
+
+    func testASavedCodeIsNotCalledSavedForTheNextCustomer() async {
+        let entry = entry()
+        apply(entry)
+        await arrived(1)
+        answers.answer(.success(.saved))
+        await becomes(.saved, entry)
+        app.state.setCustomerID("customer_1")
+        await settle()
+        XCTAssertEqual(entry.phase, .saved)
+
+        app.state.setCustomerID("customer_2")
+        await becomes(.typing, entry)
+        XCTAssertEqual(entry.text, "MAYA")
+        XCTAssertEqual(self.entry("").text, "")
+        await settle()
+        XCTAssertEqual(answers.codes.count, 1)
+
+        // It goes to the new customer only when they press.
+        apply(entry)
+        await arrived(2)
+        XCTAssertEqual(answers.customers, ["customer_1", "customer_2"])
+        answers.answer(.success(.unknownCode))
+        await becomes(.unknown, entry)
+        app.state.setCustomerID("customer_1")
+        await becomes(.saved, entry)
+    }
+
+    func testAWaitingCodeGoesOnlyToTheCustomerWhoAppliedIt() async {
+        let (entry, connection) = await failedOffline()
+        app.state.setCustomerID("customer_2")
+        await becomes(.typing, entry)
+        connection.set(true)
+        await until("a pause") { waits.all.count == 1 }
+        waits.end()
+        await arrived(2)
+        XCTAssertEqual(answers.customers, ["customer_1", "customer_1"])
+        XCTAssertEqual(entry.phase, .typing)
+        answers.answer(.success(.saved))
+        await settle()
+        XCTAssertEqual(entry.phase, .typing)
+        XCTAssertEqual(savedCount, 0)
+        XCTAssertEqual(app.said.phases, [.sending, .notSent])
+    }
+
+    func testAnAnswerForTheCustomerBeforeSaysNothing() async {
+        for answer in [CodeResult.saved, .unknownCode] {
+            app = FakeApp()
+            let entry = entry()
+            apply(entry)
+            await arrived(1)
+            app.state.setCustomerID("customer_2")
+            // Also when the answer comes before the field heard of the new customer.
+            answers.answer(.success(answer))
+            await becomes(.typing, entry)
+            await settle()
+            XCTAssertEqual(entry.phase, .typing)
+            XCTAssertTrue(entry.canApply)
+            XCTAssertEqual(savedCount, 0)
+            XCTAssertEqual(app.said.phases, [.sending])
+        }
+    }
+
+    func testAPressGoesToTheCustomerOfThatMoment() async {
+        let entry = entry()
+        // The field hasn't heard of it yet.
+        app.state.setCustomerID("customer_2")
+        apply(entry)
+        app.state.setCustomerID("customer_3")
+        await arrived(1)
+        XCTAssertEqual(answers.customers, ["customer_2"])
+    }
+
+    func testAPressNeverSendsACodeTheCustomerDidNotSee() async {
+        app = FakeApp(isOnline: false)
+        for (customerID, text) in [("customer_1", "MAYA"), ("customer_2", "LEO")] {
+            app.state.setCustomerID(customerID)
+            let entry = app.field(text)
+            apply(entry)
+            await until("sent") { answers.codes.last == text }
+            answers.fail()
+            await becomes(.notSent, entry)
+        }
+        let entry = entry("")
+        XCTAssertEqual(entry.text, "LEO")
+        app.state.setCustomerID("customer_1")
+        apply(entry)
+        XCTAssertEqual(entry.text, "MAYA")
+        await settle()
+        XCTAssertEqual(answers.codes, ["MAYA", "LEO"])
+    }
+
+    // MARK: No long wait
+
+    func testAFieldStopsWaitingAndTheCodeStays() async {
+        XCTAssertEqual(AppliedCode.patience, 10)
+        let entry = entry()
+        apply(entry)
+        await arrived(1)
+        await until("a wait") { app.patience.all.count == 1 }
+        app.patience.end()
+        await becomes(.notSent, entry)
+        XCTAssertTrue(entry.canApply)
+        XCTAssertEqual(self.entry("").phase, .notSent)
+
+        // Pressing again waits for the send that is still on its way.
+        apply(entry)
+        XCTAssertEqual(entry.phase, .sending)
+        await until("another wait") { app.patience.all.count == 2 }
+        app.patience.end()
+        await becomes(.notSent, entry)
+        XCTAssertEqual(answers.codes.count, 1)
+
+        answers.answer(.success(.saved))
+        await becomes(.saved, entry)
+        XCTAssertEqual(savedCount, 1)
+        XCTAssertEqual(app.said.phases, [.sending, .notSent, .sending, .notSent, .saved])
+    }
+
+    func testALateAnswerIsNotTakenForAnotherCode() async {
+        let entry = entry()
+        apply(entry)
+        await arrived(1)
+        await until("a wait") { app.patience.all.count == 1 }
+        app.patience.end()
+        await becomes(.notSent, entry)
+        entry.type("LEO")
+        apply(entry)
+        await arrived(2)
+        // MAYA's answer.
+        answers.answer(.success(.saved))
+        await settle()
+        XCTAssertEqual(entry.phase, .sending)
+        XCTAssertEqual(savedCount, 0)
+        answers.answer(.success(.unknownCode))
+        await becomes(.unknown, entry)
+        XCTAssertEqual(entry.text, "LEO")
+    }
+
+    func testALateAnswerIsNotTakenForAnotherCustomer() async {
+        let entry = entry()
+        apply(entry)
+        await arrived(1)
+        await until("a wait") { app.patience.all.count == 1 }
+        app.patience.end()
+        await becomes(.notSent, entry)
+        app.state.setCustomerID("customer_2")
+        answers.answer(.success(.saved))
+        await settle()
+        XCTAssertEqual(entry.phase, .typing)
+        XCTAssertEqual(savedCount, 0)
+    }
+
+    // MARK: VoiceOver
+
+    func testTriesNobodyPressedForAreQuietUntilTheyChangeSomething() async {
+        let (entry, connection) = await failedOffline()
+        for round in 1...2 {
+            connection.set(false)
+            connection.set(true)
+            await until("pause \(round)") { waits.all.count == round }
+            waits.end()
+            await arrived(round + 1)
+            connection.set(false)
+            await settle()
+            answers.fail()
+            await becomes(.notSent, entry)
+        }
+        XCTAssertEqual(app.said.phases, [.sending, .notSent])
+        connection.set(true)
+        await until("a pause") { waits.all.count == 3 }
+        waits.end()
+        await arrived(4)
+        answers.answer(.success(.saved))
+        await becomes(.saved, entry)
+        XCTAssertEqual(app.said.phases, [.sending, .notSent, .saved])
+    }
+
+    // MARK: The colours
+
+    func testTheColoursAreReadableAsSmallText() {
+        func light(_ hex: Int) -> Double {
+            let parts = [16, 8, 0].map { shift -> Double in
+                let part = Double(hex >> shift & 0xFF) / 255
+                return part <= 0.04045 ? part / 12.92 : pow((part + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * parts[0] + 0.7152 * parts[1] + 0.0722 * parts[2]
+        }
+        func contrast(_ one: Int, _ other: Int) -> Double {
+            let both = [light(one), light(other)].sorted()
+            return (both[1] + 0.05) / (both[0] + 0.05)
+        }
+        XCTAssertEqual(contrast(0, 0xFFFFFF), 21, accuracy: 0.001)
+        for color in [CodeColor.saved, CodeColor.savedHighContrast, CodeColor.unknown, CodeColor.problem] {
+            for background in [0xFFFFFF, 0xF2F2F7] {
+                XCTAssertGreaterThanOrEqual(contrast(color.light, background), 4.5, String(color.light, radix: 16))
+            }
+            for background in [0x000000, 0x1C1C1E] {
+                XCTAssertGreaterThanOrEqual(contrast(color.dark, background), 4.5, String(color.dark, radix: 16))
+            }
+        }
+        // Increase Contrast asks for 7 to 1.
+        XCTAssertGreaterThanOrEqual(contrast(CodeColor.savedHighContrast.light, 0xF2F2F7), 7)
     }
 
     // MARK: With the rest of the package
@@ -543,7 +684,8 @@ final class CodeEntryTests: XCTestCase {
             appKey: appKey, apiURL: Commish.productionAPI, transport: recorder, service: UnsupportedDevice(),
             keys: MemoryKeyStore(), note: { _ in })
         Commish.setCustomerID("customer_1")
-        let entry = CodeEntry(watcher: FakeConnection(isOn: true), log: { _ in })
+        let entry = CodeEntry(
+            codes: CustomerCodes(tools: .init(watcher: FakeConnection(isOn: true), log: { _ in }), say: { _ in }))
         entry.type(" maya ")
         for phase in [CodeEntry.Phase.deviceNotSupported, .deviceLimit, .saved] {
             entry.apply()
@@ -553,6 +695,26 @@ final class CodeEntryTests: XCTestCase {
         XCTAssertEqual(
             try JSONSerialization.jsonObject(with: XCTUnwrap(recorder.requests.last?.httpBody)) as? [String: String],
             ["code": "maya", "customerId": "customer_1"])
+    }
+
+    func testThePackageSendsForTheCustomerWhoPressed() async throws {
+        Commish.state.reset()
+        defer { Commish.state.reset() }
+        let recorder = Recorder(saved)
+        Commish.state.configure(
+            appKey: appKey, apiURL: Commish.productionAPI, transport: recorder, service: UnsupportedDevice(),
+            keys: MemoryKeyStore(), note: { _ in })
+        Commish.setCustomerID("customer_1")
+        let entry = CodeEntry(
+            codes: CustomerCodes(tools: .init(watcher: FakeConnection(isOn: true), log: { _ in }), say: { _ in }))
+        entry.type("MAYA")
+        entry.apply()
+        Commish.setCustomerID("customer_2")
+        await until("sent") { recorder.requests.count == 1 }
+        await becomes(.typing, entry)
+        XCTAssertEqual(
+            try JSONSerialization.jsonObject(with: XCTUnwrap(recorder.requests.last?.httpBody)) as? [String: String],
+            ["code": "MAYA", "customerId": "customer_1"])
     }
 
     func testApplesWatcherSaysHowItIsNow() async {

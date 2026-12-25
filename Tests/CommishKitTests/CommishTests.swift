@@ -114,9 +114,9 @@ final class CommishTests: XCTestCase {
     func testConfiguringAgainKeepsTheLineAndTheStartedRegistration() throws {
         configure(Recorder())
         Commish.setCustomerID("customer_1")
-        let before = try Commish.state.ready().0
+        let before = try Commish.state.ready(for: "customer_1").0
         configure(Recorder())
-        let after = try Commish.state.ready().0
+        let after = try Commish.state.ready(for: "customer_1").0
         XCTAssertTrue(before.turns === after.turns)
         XCTAssertTrue(before.started === after.started)
     }
@@ -143,7 +143,7 @@ final class CommishTests: XCTestCase {
         XCTAssertEqual(Commish.productionAPI.absoluteString, "https://app.commish.sh/api/v1")
         Commish.configure(appKey: appKey)
         Commish.setCustomerID("customer_1")
-        let ready = try? Commish.state.ready()
+        let ready = try? Commish.state.ready(for: "customer_1")
         XCTAssertEqual(ready?.0.apiURL, Commish.productionAPI)
         XCTAssertTrue(ready?.0.transport is URLSessionTransport)
         XCTAssertTrue(ready?.0.service is AppleAttestService)
@@ -157,6 +157,8 @@ final class CommishTests: XCTestCase {
         ]
         let words = errors.map(\.localizedDescription)
         XCTAssertEqual(Set(words).count, errors.count)
+        // Commish's limits run from ten minutes to an hour.
+        XCTAssertEqual(words[4], "Too many tries. Try again later.")
         XCTAssertTrue(words.allSatisfy { !$0.isEmpty && !$0.contains("CommishKit.CommishError") })
     }
 }

@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import os
 
@@ -28,7 +29,8 @@ public enum Commish {
     /// give RevenueCat (`Purchases.shared.appUserID`).
     ///
     /// Set it before a code is sent, and again when somebody signs in or out. `nil`
-    /// clears it. The ID is sent exactly as given.
+    /// clears it. The ID is sent exactly as given. A code goes to Commish for the customer who
+    /// was named when it was entered, also when it is sent later.
     public static func setCustomerID(_ id: String?) {
         state.setCustomerID(id)
     }
@@ -50,8 +52,7 @@ public enum Commish {
     /// code goes unsigned and counts in Test only.
     @discardableResult
     public static func sendCode(_ code: String) async throws -> CodeResult {
-        let (sender, customerID) = try state.ready()
-        return try await sender.send(code: code, customerID: customerID)
+        try await state.send(code, for: state.customer)
     }
 
     static let productionAPI = URL(string: "https://app.commish.sh/api/v1")!
@@ -105,7 +106,7 @@ extension CommishError: LocalizedError {
         case .invalidRequest:
             return "Commish refused the request. Check the customer ID."
         case .rateLimited:
-            return "Too many codes were sent. Try again in a few minutes."
+            return "Too many tries. Try again later."
         case .deviceLimit:
             return "This device entered partners' codes for five customers in 30 days, the most Commish takes."
         case .deviceNotSupported:
@@ -124,6 +125,8 @@ final class State: @unchecked Sendable {
     private var sender: CodeSender?
     private var customerID: String?
     private var unsignedNoteSent = false
+    /// Says that another customer was named, on the thread the app named them from.
+    let customerChanges = PassthroughSubject<Void, Never>()
     /// Shared by every sender, so configuring again never lets two codes sign at once.
     private let turns = Turns()
     /// Shared for the same reason: configuring again goes on with a registration.
@@ -162,11 +165,24 @@ final class State: @unchecked Sendable {
 
     func setCustomerID(_ id: String?) {
         lock.lock()
-        defer { lock.unlock() }
+        let isAnother = customerID != id
         customerID = id
+        lock.unlock()
+        if isAnother { customerChanges.send() }
     }
 
-    func ready() throws -> (CodeSender, String) {
+    var customer: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return customerID
+    }
+
+    func send(_ code: String, for customerID: String?) async throws -> CodeResult {
+        let (sender, customerID) = try ready(for: customerID)
+        return try await sender.send(code: code, customerID: customerID)
+    }
+
+    func ready(for customerID: String?) throws -> (CodeSender, String) {
         lock.lock()
         defer { lock.unlock() }
         guard let sender else { throw CommishError.notConfigured }

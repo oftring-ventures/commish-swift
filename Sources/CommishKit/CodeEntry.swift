@@ -1,8 +1,8 @@
+import Combine
 import Foundation
-import os
 
-/// What ``CommishCodeField`` knows and does, without how it looks: the text, what became of
-/// it, and when it is sent.
+/// What one ``CommishCodeField`` shows, without how it looks: the text and what became of it.
+/// The codes themselves are in ``CustomerCodes``, which every field shares.
 @MainActor
 final class CodeEntry: ObservableObject {
     enum Phase: Equatable, CaseIterable {
@@ -22,191 +22,108 @@ final class CodeEntry: ObservableObject {
 
     @Published private(set) var text = ""
     @Published private(set) var phase = Phase.typing
+    /// What somebody typed over a code on its way. The text field shows it already, and takes
+    /// the old text back only after its own text was this for a moment.
+    @Published private(set) var typedOver: String?
 
-    private let send: @Sendable (String) async throws -> CodeResult
-    private let watcher: any ConnectionWatcher
-    private let pause: @Sendable (TimeInterval) async throws -> Void
-    private let log: @Sendable (String) -> Void
-
-    private var onSaved: (@MainActor () -> Void)?
-    private var isShown = true
-    /// The code may still arrive: it is sent again when the connection returns.
-    private var isWaiting = false
-    /// What the watcher said last.
-    private var isConnected: Bool?
-    /// The connection returned since the code was last sent, and is still there.
-    private var cameBack = false
-    /// How many tries in a row nobody pressed for.
-    private var ownTries = 0
-    private var watching: Task<Void, Never>?
-    private var nextTry: Task<Void, Never>?
-
-    /// How long to wait after the connection returned. A new connection needs a moment, and
-    /// one that comes and goes must not have the code sent over and over.
-    static let pauses: [TimeInterval] = [1, 5, 30, 120]
-
-    init(
-        send: @escaping @Sendable (String) async throws -> CodeResult = { try await Commish.sendCode($0) },
-        watcher: any ConnectionWatcher = PathWatcher(),
-        pause: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
-            try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-        },
-        log: @escaping @Sendable (String) -> Void = { text in
-            Logger(subsystem: "sh.commish.CommishKit", category: "codes").error("\(text, privacy: .public)")
-        }
-    ) {
-        self.send = send
-        self.watcher = watcher
-        self.pause = pause
-        self.log = log
+    /// Where the text in the field comes from.
+    private enum Source {
+        /// The customer typed it here and didn't send it. Nothing but the customer changes it.
+        case typed
+        /// It is the code every field shares.
+        case shared
+        /// It was refused, or it was meant for the customer before this one. It stays until
+        /// the fields share a code again.
+        case left
     }
 
-    deinit {
-        watching?.cancel()
-        nextTry?.cancel()
+    private let codes: CustomerCodes
+    private var source = Source.shared
+    /// The customer the field was last shown for.
+    private var customerID: String?
+    private var isShown = false
+
+    init(codes: CustomerCodes? = nil) {
+        self.codes = codes ?? .shared
+        customerID = self.codes.customerID
+        self.codes.add(self)
+        update()
     }
 
     /// Whether there is something to send that Commish doesn't have yet.
     var canApply: Bool {
-        phase != .sending && phase != .saved && !text.allSatisfy(\.isWhitespace)
+        phase != .sending && phase != .saved && !isBlank
     }
+
+    private var isBlank: Bool { text.allSatisfy(\.isWhitespace) }
+
+    /// Whether the customer sees here what became of the code they applied.
+    var isSeenWithSharedCode: Bool { isShown && source != .typed }
 
     /// The customer changed the text. What was said about the old one goes away. While a
     /// code is on its way the text stays as it was sent.
     func type(_ new: String) {
-        guard phase != .sending, new != text else { return }
+        guard new != text else { return }
+        guard phase != .sending else {
+            typedOver = new
+            return
+        }
         text = new
         phase = .typing
-        stopWaiting()
+        source = .typed
+        update()
     }
 
-    /// Sends the code, unless one is on its way or this one is saved. `onSaved` is called
-    /// once Commish has it.
+    /// The text field has what was typed over the code. Now it can show the code again.
+    func undoTypedOver() { typedOver = nil }
+
+    /// Sends the code for the customer of this moment, unless it is on its way or saved.
+    /// `onSaved` is called once Commish has it.
     func apply(onSaved: (@MainActor () -> Void)? = nil) {
-        guard canApply else { return }
-        self.onSaved = onSaved
-        ownTries = 0
-        sendNow()
+        let seen = text
+        update()
+        // Another customer's own code may just have come up. Nobody pressed for that one.
+        guard canApply, text == seen else { return }
+        source = .shared
+        codes.apply(text, for: customerID, onSaved: onSaved)
     }
 
     /// The field is on the screen.
     func appeared() {
         isShown = true
-        guard isWaiting || phase == .sending else { return }
-        watch()
-        if isWaiting, cameBack { trySoon() }
+        // One that was left empty has nothing to lose.
+        if isBlank { source = .shared }
+        update()
     }
 
-    /// The field left the screen. A code on its way still arrives, because the customer
-    /// asked for it. Nothing new is sent until the field is back.
-    func left() {
-        isShown = false
-        stopWatching()
-    }
+    /// The field left the screen. Its code is sent all the same, because the customer asked
+    /// for it.
+    func left() { isShown = false }
 
-    private func sendNow() {
-        nextTry?.cancel()
-        nextTry = nil
-        isWaiting = false
-        cameBack = false
-        phase = .sending
-        // From here on, so that a connection that returns before the answer isn't missed.
-        if isShown { watch() }
-        Task {
-            do {
-                switch try await send(text) {
-                case .saved: finish(.saved)
-                case .unknownCode: finish(.unknown)
-                }
-            } catch {
-                // The customer can't act on the reason. The developer can.
-                log("Commish: the code was not saved. \(error.localizedDescription)")
-                fail(error)
-            }
+    /// Shows the shared code, unless the customer typed another one here.
+    func update() {
+        if codes.customerID != customerID {
+            customerID = codes.customerID
+            // What was said here was for the other customer. The text stays, and is sent for
+            // this one only if they press Apply.
+            if source != .typed { show(text, .typing, .left) }
         }
+        guard let code = codes.code(for: customerID), source != .typed || text == code.text else { return }
+        show(code.text, code.phase, .shared)
     }
 
-    private func fail(_ error: any Error) {
-        switch error as? CommishError {
-        case .rateLimited: finish(.tooManyTries)
-        case .deviceLimit: finish(.deviceLimit)
-        // Both are final for this device.
-        case .deviceNotSupported, .attestationRefused: finish(.deviceNotSupported)
-        // The app has to change something first, so the connection makes no difference.
-        case .notConfigured, .customerIDMissing, .invalidAppKey, .invalidRequest: finish(.notSent)
-        case .unavailable, nil:
-            phase = .notSent
-            isWaiting = true
-            if isShown, cameBack { trySoon() }
+    /// The shared code was refused. The fields that showed it say why.
+    func refused(_ code: AppliedCode) {
+        guard source == .shared, code.customerID == customerID, customerID == codes.customerID else {
+            return update()
         }
+        show(code.text, code.phase, .left)
     }
 
-    /// Commish answered, or no later try can go better by itself.
-    private func finish(_ result: Phase) {
-        phase = result
-        stopWaiting()
-        let onSaved = self.onSaved
-        self.onSaved = nil
-        if result == .saved { onSaved?() }
-    }
-
-    // MARK: The connection
-
-    private func watch() {
-        guard watching == nil else { return }
-        let changes = watcher.changes()
-        watching = Task { [weak self] in
-            for await isConnected in changes {
-                guard !Task.isCancelled else { return }
-                self?.connection(isConnected)
-            }
-        }
-    }
-
-    private func connection(_ isConnected: Bool) {
-        let before = self.isConnected
-        self.isConnected = isConnected
-        guard isConnected else {
-            cameBack = false
-            return
-        }
-        // A connection that was there all along didn't return: then Commish or Apple is
-        // what can't be reached, and only the customer tries again.
-        guard before == false else { return }
-        cameBack = true
-        if isWaiting { trySoon() }
-    }
-
-    private func trySoon() {
-        guard nextTry == nil else { return }
-        let seconds = Self.pauses[min(ownTries, Self.pauses.count - 1)]
-        nextTry = Task { [weak self, pause] in
-            do { try await pause(seconds) } catch { return }
-            guard !Task.isCancelled else { return }
-            self?.tryAgain()
-        }
-    }
-
-    private func tryAgain() {
-        nextTry = nil
-        // The connection may be gone again. Its next return starts another wait.
-        guard isWaiting, cameBack else { return }
-        ownTries += 1
-        sendNow()
-    }
-
-    private func stopWaiting() {
-        isWaiting = false
-        cameBack = false
-        isConnected = nil
-        stopWatching()
-    }
-
-    private func stopWatching() {
-        watching?.cancel()
-        watching = nil
-        nextTry?.cancel()
-        nextTry = nil
+    private func show(_ text: String, _ phase: Phase, _ source: Source) {
+        self.source = source
+        if self.text != text { self.text = text }
+        if self.phase != phase { self.phase = phase }
     }
 }
 
@@ -237,7 +154,7 @@ extension CodeEntry.Phase {
         case .saved: return "Code saved"
         case .unknown: return "We don’t know that code. Check it and try again."
         case .notSent: return "Couldn’t save the code. Try again."
-        case .tooManyTries: return "Too many tries. Wait a minute, then try again."
+        case .tooManyTries: return "Too many tries. Try again later."
         case .deviceLimit: return "This device can’t save more codes right now."
         case .deviceNotSupported: return "Codes can’t be saved on this device."
         }
@@ -252,4 +169,16 @@ extension CodeEntry.Phase {
         case .unknown, .notSent, .tooManyTries, .deviceLimit, .deviceNotSupported: return true
         }
     }
+}
+
+// MARK: The colours
+
+/// The field's own colours, as 0xRRGGBB. Each is readable as small text on white and on the
+/// grey behind Apple's grouped lists, or on black.
+enum CodeColor {
+    static let saved = (light: 0x1E7B34, dark: 0x30D158)
+    /// For people who switched on Increase Contrast.
+    static let savedHighContrast = (light: 0x0F5C25, dark: 0x30D158)
+    static let unknown = (light: 0xD70015, dark: 0xFF6961)
+    static let problem = (light: 0xB25000, dark: 0xFFB340)
 }

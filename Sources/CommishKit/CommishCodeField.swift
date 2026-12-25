@@ -13,10 +13,17 @@ import UIKit
 /// Commish has it. When the connection was the problem, it tries again once that returns.
 ///
 /// It takes its accent colour, typeface, text size and light or dark look from the views
-/// around it, as Apple's own controls do.
+/// around it, as Apple's own controls do. Before iOS 26 a `.font` you set around it also sizes
+/// the message under the field. From iOS 26 on the message is a little smaller than that font.
 ///
-/// A code belongs to the customer it was entered for. If customers sign in to your app, add
-/// `.id(customerID)`, so that the field starts afresh for the next one.
+/// Every field in your app shows the same code. One that is still to be sent is sent when the
+/// connection returns, also after the customer left the screen. Nothing is written to the
+/// device: quitting the app loses a code that is still to be sent, and after a relaunch the
+/// field starts empty.
+///
+/// A code belongs to the customer who was named when they pressed Apply. When you name another
+/// one, the field stops saying that the code is saved. It keeps the text, and sends it for the
+/// new customer only if they press Apply.
 public struct CommishCodeField: View {
     @StateObject private var entry: CodeEntry
     private let onSaved: (@MainActor () -> Void)?
@@ -25,9 +32,12 @@ public struct CommishCodeField: View {
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.font) private var font
+    /// Off when the app disabled the views around it.
+    @Environment(\.isEnabled) private var isEnabled
 
-    /// - Parameter onSaved: Called each time Commish has saved a code. That can be after the
-    ///   field left the screen, when the customer moved on before the answer came.
+    /// - Parameter onSaved: Called each time Commish has saved a code that was entered in this
+    ///   field. That can be after the field left the screen, when the customer moved on before
+    ///   the answer came. It isn't called once you have named another customer.
     public init(onSaved: (@MainActor () -> Void)? = nil) {
         self.init(entry: CodeEntry(), onSaved: onSaved)
     }
@@ -50,14 +60,14 @@ public struct CommishCodeField: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: entry.phase)
         .onAppear(perform: entry.appeared)
         .onDisappear(perform: entry.left)
-        .onChange(of: entry.phase, perform: announce)
+        .onChange(of: entry.typedOver) { if $0 != nil { entry.undoTypedOver() } }
     }
 
     /// At the largest text sizes the button goes under the field.
     private var isLarge: Bool { textSize.isAccessibilitySize }
 
     @ViewBuilder private var line: some View {
-        TextField(text: Binding(get: { entry.text }, set: entry.type), prompt: Text(verbatim: CodeEntry.label)) {
+        TextField(text: Binding(get: { entry.typedOver ?? entry.text }, set: { entry.type($0) }), prompt: Text(verbatim: CodeEntry.label)) {
             Text(verbatim: CodeEntry.label)
         }
             .textInputAutocapitalization(.characters)
@@ -67,8 +77,9 @@ public struct CommishCodeField: View {
             .onSubmit(apply)
             // The return key is the field's own here, and not also the app's form's.
             .submitScope()
-            .foregroundStyle(entry.phase == .sending ? .secondary : .primary)
-            .disabled(entry.phase == .sending)
+            // Not disabled while a code is on its way: that would close the keyboard. The entry
+            // ignores what is typed then.
+            .foregroundStyle(entry.phase == .sending || !isEnabled ? .secondary : .primary)
             .accessibilityLabel(Text(verbatim: CodeEntry.label))
             // The field, then its button, then what happened: by their edges alone VoiceOver
             // would begin with the button, which is taller than the text.
@@ -82,7 +93,7 @@ public struct CommishCodeField: View {
             }
         // One button in every state, so that VoiceOver keeps its place on it.
         Button(action: apply) { EmptyView() }
-            .buttonStyle(ApplyButton(phase: entry.phase, isOn: entry.canApply, isLarge: isLarge))
+            .buttonStyle(ApplyButton(phase: entry.phase, isOn: entry.canApply && isEnabled, isLarge: isLarge))
             .disabled(!entry.canApply && entry.phase != .saved)
             .allowsHitTesting(entry.canApply)
             .accessibilityLabel(Text(verbatim: entry.phase.button))
@@ -92,7 +103,10 @@ public struct CommishCodeField: View {
 
     static var shape: RoundedRectangle { RoundedRectangle(cornerRadius: 10, style: .continuous) }
 
-    private func apply() { entry.apply(onSaved: onSaved) }
+    private func apply() {
+        guard isEnabled else { return }
+        entry.apply(onSaved: onSaved)
+    }
 
     private func says(_ message: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -116,26 +130,30 @@ public struct CommishCodeField: View {
         #endif
         return font
     }
+}
 
-    /// Has VoiceOver read what happened without moving the person's place.
-    private func announce(_ phase: CodeEntry.Phase) {
-        guard let words = phase.announcement else { return }
-        let said = NSMutableAttributedString(string: words)
-        if #available(iOS 17, *), phase != .sending {
-            // An answer is not lost behind whatever is being read.
-            said.addAttribute(
-                .accessibilitySpeechAnnouncementPriority, value: UIAccessibilityPriority.high,
-                range: NSRange(location: 0, length: said.length))
-        }
-        UIAccessibility.post(notification: .announcement, argument: said)
+/// Has VoiceOver read what happened without moving the person's place.
+@MainActor
+func announce(_ phase: CodeEntry.Phase) {
+    guard let words = phase.announcement else { return }
+    let said = NSMutableAttributedString(string: words)
+    if #available(iOS 17, *), phase != .sending {
+        // An answer is not lost behind whatever is being read.
+        said.addAttribute(
+            .accessibilitySpeechAnnouncementPriority, value: UIAccessibilityPriority.high,
+            range: NSRange(location: 0, length: said.length))
     }
+    UIAccessibility.post(notification: .announcement, argument: said)
 }
 
 /// The button, the wait and "Saved": three looks of one place.
-private struct ApplyButton: ButtonStyle {
+struct ApplyButton: ButtonStyle {
     let phase: CodeEntry.Phase
     let isOn: Bool
     let isLarge: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
 
     func makeBody(configuration: Configuration) -> some View {
         content
@@ -161,7 +179,7 @@ private struct ApplyButton: ButtonStyle {
         default:
             if isOn {
                 label.foregroundStyle(.white).overlay {
-                    label.foregroundStyle(Color(white: 0.11)).mask { LightAccent() }
+                    label.foregroundStyle(Color(white: 0.11)).mask { AccentSplit(at: 0.58) }
                 }
             } else {
                 label.foregroundStyle(Color(uiColor: .tertiaryLabel))
@@ -170,27 +188,52 @@ private struct ApplyButton: ButtonStyle {
     }
 
     private var label: some View {
-        Text(verbatim: phase.button).fontWeight(.semibold).lineLimit(1).fixedSize()
+        // Under the field it takes a second line rather than run out of a narrow row.
+        Text(verbatim: phase.button).fontWeight(.semibold)
+            .multilineTextAlignment(.center)
+            .lineLimit(isLarge ? 2 : 1)
+            .fixedSize(horizontal: !isLarge, vertical: true)
     }
 
     @ViewBuilder private var background: some View {
         if isOn {
-            CommishCodeField.shape.fill(.tint)
+            CommishCodeField.shape.fill(.tint).overlay { border }
         } else if phase != .saved {
             CommishCodeField.shape.fill(Color(uiColor: .tertiarySystemFill))
         }
     }
+
+    /// A hairline where the accent colour is almost the background's, so that the button
+    /// keeps its shape.
+    private var border: some View {
+        CommishCodeField.shape.strokeBorder(Color(uiColor: .systemGray), lineWidth: 1 / displayScale)
+            .mask {
+                if colorScheme == .dark {
+                    AccentSplit(at: 0.2, keepsDark: true)
+                } else {
+                    AccentSplit(at: 0.88)
+                }
+            }
+    }
 }
 
-/// Opaque where the app's accent colour is too light for white text, and clear where it isn't.
-/// SwiftUI doesn't tell a view what the accent colour is, but it can draw it: in grey, then
-/// split at the brightness where white has a contrast of 3 to 1.
-private struct LightAccent: View {
+/// Opaque where the app's accent colour is lighter than a grey, or darker than it, and clear
+/// elsewhere. SwiftUI doesn't tell a view what the accent colour is, but it can draw it: in
+/// grey, then split at that brightness. White text has a contrast of 3 to 1 on a grey of 0.58.
+private struct AccentSplit: View {
+    let grey: Double
+    let keepsDark: Bool
+
+    init(at grey: Double, keepsDark: Bool = false) {
+        self.grey = grey
+        self.keepsDark = keepsDark
+    }
+
     var body: some View {
         Rectangle().fill(.tint)
             .grayscale(1)
-            .brightness(-0.08)
-            .contrast(100)
+            .brightness(0.5 - grey)
+            .contrast(keepsDark ? -100 : 100)
             .luminanceToAlpha()
     }
 }
@@ -208,15 +251,17 @@ extension CodeEntry.Phase {
 }
 
 extension Color {
-    fileprivate static let savedCode = adaptive(light: 0x248A3D, dark: 0x30D158)
-    fileprivate static let unknownCode = adaptive(light: 0xD70015, dark: 0xFF6961)
-    fileprivate static let codeProblem = adaptive(light: 0xB25000, dark: 0xFFB340)
+    static let savedCode = adaptive(CodeColor.saved, highContrast: CodeColor.savedHighContrast)
+    fileprivate static let unknownCode = adaptive(CodeColor.unknown)
+    fileprivate static let codeProblem = adaptive(CodeColor.problem)
 
-    /// Each is readable as small text on its background.
-    private static func adaptive(light: Int, dark: Int) -> Color {
+    private static func adaptive(
+        _ normal: (light: Int, dark: Int), highContrast: (light: Int, dark: Int)? = nil
+    ) -> Color {
         Color(
             uiColor: UIColor { traits in
-                let hex = traits.userInterfaceStyle == .dark ? dark : light
+                let pair = traits.accessibilityContrast == .high ? highContrast ?? normal : normal
+                let hex = traits.userInterfaceStyle == .dark ? pair.dark : pair.light
                 return UIColor(
                     red: CGFloat(hex >> 16) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255,
                     blue: CGFloat(hex & 0xFF) / 255, alpha: 1)

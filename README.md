@@ -52,15 +52,21 @@ CommishCodeField()
 ```
 
 The field sends the code and says what became of it. It says "Code saved" only once Commish has
-the code. If the connection was the problem, it tries again by itself when that returns. It takes
-its accent colour, typeface, text size and light or dark look from your app, and shows no Commish
-name. The words in it are in English.
+the code. It takes its accent colour, typeface, text size and light or dark look from your app,
+and shows no Commish name. Before iOS 26, a `.font` you set around it also sizes the message under
+the field. The words in it are in English.
+
+Every field in your app shows the same code. If the connection was the problem, the code is sent
+again by itself when that returns, also after the customer left the screen. Nothing is written to
+the device: quitting the app loses a code that is still to be sent, and the field starts empty
+after a relaunch.
 
 To do something once a code is saved, pass a closure: `CommishCodeField { … }`. Never hold up a
 purchase for a code.
 
-If customers sign in, add `.id(customerID)` with an ID your view follows. The field then starts
-afresh for the next customer, because a code belongs to the one it was entered for.
+A code belongs to the customer who was named when they pressed Apply, also when it is sent later.
+Once you name another customer, the field stops saying that the code is saved. It keeps the text,
+and sends it for the new customer only if they press Apply.
 
 A code counts when it was saved **before** the purchase, and at most 30 days before it. In
 Test, one that came later is matched too, so that you can try things in any order.

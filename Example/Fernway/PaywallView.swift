@@ -27,9 +27,10 @@ struct PaywallView: View {
                     } else {
                         Section("Membership") { plans }
                         Section {
-                            // If your customers sign in, add .id(customerID): a code belongs to
-                            // the customer it was entered for.
                             CommishCodeField()
+                        } header: {
+                            // As it is written, and not in capitals.
+                            Text("Have a partner code?").textCase(nil)
                         } footer: {
                             Text("Did somebody recommend Fernway? Their code tells us who. It doesn’t change the price.")
                         }
