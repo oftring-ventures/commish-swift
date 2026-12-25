@@ -122,12 +122,15 @@ struct API: Sendable {
             return .ok(data)
         case 401:
             throw CommishError.invalidAppKey
+        case 403:
+            throw errorCode(data) == "signature_required" ? CommishError.deviceNotSupported : CommishError.unavailable
         case 409, 422:
-            if let refusal = refusal(data), refusal.status == response.statusCode, expecting.contains(refusal) {
+            if let refusal = errorCode(data).flatMap(Refusal.init), refusal.status == response.statusCode, expecting.contains(refusal) {
                 return .refused(refusal)
             }
             throw response.statusCode == 422 ? CommishError.invalidRequest : CommishError.unavailable
         case 429:
+            if errorCode(data) == "device_limit" { throw CommishError.deviceLimit }
             let seconds = response.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init)
             throw CommishError.rateLimited(retryAfter: seconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil })
         case 502, 503, 504:
@@ -137,12 +140,13 @@ struct API: Sendable {
         }
     }
 
-    private static func refusal(_ data: Data) -> Refusal? {
+    /// The `code` of a refusal of the shape `{"error":{"code":"…"}}`.
+    private static func errorCode(_ data: Data) -> String? {
         struct Answer: Decodable {
             struct Body: Decodable { let code: String }
             let error: Body
         }
-        return (try? JSONDecoder().decode(Answer.self, from: data)).flatMap { Refusal(rawValue: $0.error.code) }
+        return (try? JSONDecoder().decode(Answer.self, from: data))?.error.code
     }
 
     /// Failures of the connection that often pass within seconds.

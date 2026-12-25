@@ -77,9 +77,15 @@ public enum CommishError: Error, Sendable, Equatable {
     /// Commish refused the request: the customer ID is longer than 255 characters or
     /// holds text that can't be stored.
     case invalidRequest
-    /// Too many codes were sent, or this device entered partners' codes for five customers
-    /// in 30 days. `retryAfter` is how many seconds to wait, when waiting helps.
+    /// Too many codes were sent. `retryAfter` is how many seconds to wait, when Commish
+    /// says so.
     case rateLimited(retryAfter: TimeInterval?)
+    /// This device entered partners' codes for five customers in 30 days, which is the most
+    /// Commish takes.
+    case deviceLimit
+    /// A partner's Live code came from something that can't sign it: a simulator, a Mac or
+    /// an app extension. Only the app itself on an iPhone or iPad can send it.
+    case deviceNotSupported
     /// Commish or Apple's service could not be reached, or Commish could not save the code.
     /// Sending it again is safe.
     case unavailable
@@ -100,6 +106,10 @@ extension CommishError: LocalizedError {
             return "Commish refused the request. Check the customer ID."
         case .rateLimited:
             return "Too many codes were sent. Try again in a few minutes."
+        case .deviceLimit:
+            return "This device entered partners' codes for five customers in 30 days, the most Commish takes."
+        case .deviceNotSupported:
+            return "A partner's Live code can only be sent by the app itself on a real iPhone or iPad."
         case .unavailable:
             return "Commish or Apple's service could not be reached. Try again."
         case .attestationRefused:

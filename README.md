@@ -102,8 +102,10 @@ it: its description is meant for you, not for your customers.
 | `customerIDMissing` | `Commish.setCustomerID(_:)` wasn't called, or got `nil`. |
 | `invalidAppKey` | The app key isn't one Commish knows. Copy it again. |
 | `invalidRequest` | The customer ID is longer than 255 characters or can't be stored. |
-| `rateLimited` | Too many codes in a short time: `retryAfter` says how long to wait. Without it, this device may have entered partners' codes for five customers in 30 days, which is the most Commish takes. Your test code never counts. |
-| `unavailable` | Commish or Apple's service couldn't be reached. Send the code again. A simulator also gets this for a partner's Live code, which only a real device can send. |
+| `rateLimited` | Too many codes in a short time: `retryAfter` says how long to wait, when Commish says so. |
+| `deviceLimit` | This device entered partners' codes for five customers in 30 days, which is the most Commish takes. Your test code never counts. |
+| `deviceNotSupported` | A partner's Live code came from a simulator, a Mac or an app extension. Only the app itself on a real iPhone or iPad can send one. |
+| `unavailable` | Commish or Apple's service couldn't be reached. Send the code again. |
 | `attestationRefused` | Commish couldn't accept this device's proof, also after a second key. |
 
 ## Privacy

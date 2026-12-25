@@ -153,7 +153,7 @@ final class CommishTests: XCTestCase {
     func testEveryErrorSaysWhatToDo() {
         let errors: [CommishError] = [
             .notConfigured, .customerIDMissing, .invalidAppKey, .invalidRequest, .rateLimited(retryAfter: 600),
-            .unavailable, .attestationRefused,
+            .deviceLimit, .deviceNotSupported, .unavailable, .attestationRefused,
         ]
         let words = errors.map(\.localizedDescription)
         XCTAssertEqual(Set(words).count, errors.count)
