@@ -300,7 +300,7 @@ final class CodeEntryTests: XCTestCase {
                 "Too many tries. Wait a minute, then try again."
             ),
             .deviceLimit: (
-                "Apply", "This iPhone can’t save more codes right now.", "This iPhone can’t save more codes right now."
+                "Apply", "This device can’t save more codes right now.", "This device can’t save more codes right now."
             ),
             .deviceNotSupported: (
                 "Apply", "Codes can’t be saved on this device.", "Codes can’t be saved on this device."

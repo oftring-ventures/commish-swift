@@ -57,7 +57,7 @@ offer and the RevenueCat webhook are set up in Commish.
    | `.saved` | "Code saved" |
    | `.unknownCode` | "We don’t know that code. Check it and try again." |
    | `rateLimited` | "Too many tries. Wait a minute, then try again." |
-   | `deviceLimit` | "This iPhone can’t save more codes right now." |
+   | `deviceLimit` | "This device can’t save more codes right now." |
    | `deviceNotSupported`, `attestationRefused` | "Codes can’t be saved on this device." |
    | Any other error | "Couldn’t save the code. Try again." |
 

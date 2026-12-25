@@ -238,7 +238,7 @@ extension CodeEntry.Phase {
         case .unknown: return "We don’t know that code. Check it and try again."
         case .notSent: return "Couldn’t save the code. Try again."
         case .tooManyTries: return "Too many tries. Wait a minute, then try again."
-        case .deviceLimit: return "This iPhone can’t save more codes right now."
+        case .deviceLimit: return "This device can’t save more codes right now."
         case .deviceNotSupported: return "Codes can’t be saved on this device."
         }
     }
