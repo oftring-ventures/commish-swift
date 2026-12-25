@@ -38,20 +38,29 @@ offer and the RevenueCat webhook are set up in Commish.
 4. **Add the field** where a customer is before they buy: beside the prices, on the first screen
    if the prices come later, and in settings. A code counts only when it was saved **before**
    the purchase, at most 30 days before it, so a customer who already subscribes needs no
-   field. Build it from the app's own
-   components and text styles. It has five states:
+   field:
 
-   | State | Say |
+   ```swift
+   CommishCodeField()
+   ```
+
+   It is a SwiftUI view that sends the code, shows every state and tries again when the
+   connection returns. It takes the accent colour, typeface, text size and light or dark look
+   around it, so don't style it. Write a line above it in the app's own words, such as "Have a
+   partner code?".
+
+   Draw a field of your own only when the person asks for one. Send the code with
+   `Commish.sendCode(_:)`, take no second code while one is on its way, and say:
+
+   | What happened | Say |
    | --- | --- |
-   | Empty | "Partner's code" as the field's label |
-   | Sending | Nothing. Show progress, and take no second code |
-   | Saved | "Code saved" |
-   | Unknown code | "We don't know that code" |
-   | Not sent | "Couldn't save the code. Try again." |
+   | `.saved` | "Code saved" |
+   | `.unknownCode` | "We don’t know that code. Check it and try again." |
+   | `rateLimited` | "Too many tries. Wait a minute, then try again." |
+   | `deviceLimit` | "This iPhone can’t save more codes right now." |
+   | `deviceNotSupported`, `attestationRefused` | "Codes can’t be saved on this device." |
+   | Any other error | "Couldn’t save the code. Try again." |
 
-   [`Example/Fernway/CodeField.swift`](../Example/Fernway/CodeField.swift) shows them. It uses
-   two iOS 17 calls, which its comments name, so replace them in an app that supports iOS 15
-   or 16.
 5. **Start the field afresh when the customer changes**, for example with `.id(customerID)`. A
    code belongs to the customer it was entered for. RevenueCat joins the IDs when a new account
    signs in and the ID before it was RevenueCat's anonymous one, and the code still counts. In
@@ -59,10 +68,10 @@ offer and the RevenueCat webhook are set up in Commish.
 
 ## Rules
 
-- Show "Code saved" only after `sendCode` returned `.saved`.
-- After an error, keep what was typed and offer to try again. Sending twice is safe.
-- Log the error's `localizedDescription`. Don't show it to customers. CommishKit doesn't log it
-  for you.
+- With `sendCode`, show "Code saved" only after it returned `.saved`. After an error, keep what
+  was typed and offer to try again. Sending twice is safe.
+- With `sendCode`, log the error's `localizedDescription`, and don't show it to customers.
+  `CommishCodeField` logs it for you.
 - A code never changes a price, unlocks a feature or blocks a purchase. Don't write that it does.
 - Don't send a code the customer didn't submit, and don't fill one in for them.
 - Purchases reach Commish from RevenueCat. Don't report them from the app or a server as well:

@@ -1,3 +1,4 @@
+import CommishKit
 import RevenueCat
 import SwiftUI
 
@@ -26,7 +27,9 @@ struct PaywallView: View {
                     } else {
                         Section("Membership") { plans }
                         Section {
-                            CodeField()
+                            // If your customers sign in, add .id(customerID): a code belongs to
+                            // the customer it was entered for.
+                            CommishCodeField()
                         } footer: {
                             Text("Did somebody recommend Fernway? Their code tells us who. It doesn’t change the price.")
                         }

@@ -47,18 +47,20 @@ Commish.setCustomerID(Purchases.shared.appUserID)
 on your first screen if the prices come later, and in settings.
 
 ```swift
-do {
-    switch try await Commish.sendCode(typed) {
-    case .saved: message = "Code saved"
-    case .unknownCode: message = "We don’t know that code"
-    }
-} catch {
-    // Not confirmed. Sending again is safe.
-    message = "Couldn’t save the code. Try again."
-}
+Text("Have a partner code?")
+CommishCodeField()
 ```
 
-Say that a code is saved only after `.saved`. Never hold up a purchase for a code.
+The field sends the code and says what became of it. It says "Code saved" only once Commish has
+the code. If the connection was the problem, it tries again by itself when that returns. It takes
+its accent colour, typeface, text size and light or dark look from your app, and shows no Commish
+name. The words in it are in English.
+
+To do something once a code is saved, pass a closure: `CommishCodeField { … }`. Never hold up a
+purchase for a code.
+
+If customers sign in, add `.id(customerID)` with an ID your view follows. The field then starts
+afresh for the next customer, because a code belongs to the one it was entered for.
 
 A code counts when it was saved **before** the purchase, and at most 30 days before it. In
 Test, one that came later is matched too, so that you can try things in any order.
@@ -70,6 +72,26 @@ other case it doesn't, and they enter the code again.
 [`Example`](Example) is a small app with all three, for iOS 17 or later. Put your two keys in
 `Keys.swift` and run it. To run it on a device, choose your team and set your app's own bundle
 ID.
+
+### Draw your own field
+
+If you'd rather build the field yourself, or your app uses UIKit alone, send the code with
+`sendCode`:
+
+```swift
+do {
+    switch try await Commish.sendCode(typed) {
+    case .saved: message = "Code saved"
+    case .unknownCode: message = "We don’t know that code. Check it and try again."
+    }
+} catch {
+    // Not confirmed. Sending again is safe.
+    message = "Couldn’t save the code. Try again."
+}
+```
+
+Say that a code is saved only after `.saved`. [The errors](#when-a-code-isnt-saved) tell you when
+trying again helps.
 
 ## Connect RevenueCat
 
@@ -92,6 +114,9 @@ The Test page fills in as each step arrives. Connect RevenueCat and publish the 
 first: until then every code is answered with `unknownCode`.
 
 ## When a code isn't saved
+
+`CommishCodeField` tells the customer what they can do, and logs the reason for you under the
+subsystem `sh.commish.CommishKit`.
 
 `sendCode` throws a `CommishError`, or a `CancellationError` when its task is cancelled. Log
 it: its description is meant for you, not for your customers.
